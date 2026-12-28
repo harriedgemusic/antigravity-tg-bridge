@@ -917,6 +917,54 @@ class HandlersAndBotTests(unittest.IsolatedAsyncioTestCase):
             ide.paste_text_to_prompt.assert_awaited_once()
             self.assertEqual(ide.paste_text_to_prompt.call_args.kwargs["target_title"], "proj — main.py")
 
+    async def test_unmapped_forum_topic_never_falls_back_to_active_chat(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            st = state_mod.BridgeState(root / "rt/state.json")
+            st.target_window_title = "proj — main.py"
+            st.target_window_index = 1
+            cfg = config_mod.Config(
+                bot_token="123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                allowed_user_ids={1},
+                forum_chat_id=-1001,
+                runtime_dir=root / "rt",
+                inbox_dir=root / "rt/inbox",
+                state_file=root / "rt/state.json",
+            )
+            ide = SimpleNamespace(
+                paste_text_to_prompt=AsyncMock(return_value=(True, "proj — main.py")),
+                switch_to_conversation=AsyncMock(return_value=(True, "x")),
+            )
+            h = handlers.BotHandlers(SimpleNamespace(), cfg, st, ide, SimpleNamespace())
+            h.send_temp_info = AsyncMock()
+
+            msg = SimpleNamespace(
+                from_user=SimpleNamespace(id=1),
+                chat=SimpleNamespace(id=-1001, type="supergroup"),
+                message_id=88,
+                message_thread_id=893,
+                text="Привет",
+                entities=None,
+            )
+            ok = await h._forward_text_to_ide(msg, "Привет")
+            self.assertFalse(ok)
+            ide.paste_text_to_prompt.assert_not_awaited()
+            h.send_temp_info.assert_awaited_once()
+            self.assertIn("не привязан", h.send_temp_info.call_args.args[1])
+
+            # General topic (thread_id=None or 1) still routes to default target window
+            msg_general = SimpleNamespace(
+                from_user=SimpleNamespace(id=1),
+                chat=SimpleNamespace(id=-1001, type="supergroup"),
+                message_id=89,
+                message_thread_id=1,
+                text="Привет",
+                entities=None,
+            )
+            ok_gen = await h._forward_text_to_ide(msg_general, "Привет")
+            self.assertTrue(ok_gen)
+            ide.paste_text_to_prompt.assert_awaited_once()
+
     async def test_deleted_chat_deletes_topic_while_archived_only_closes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

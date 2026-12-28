@@ -2270,6 +2270,12 @@ class BotHandlers:
                         wkey,
                         "⚠️ Окно проекта закрыто — откройте папку проекта, чтобы писать в это окно.",
                     )
+                return (
+                    None,
+                    None,
+                    "⚠️ Этот топик не привязан ни к одному окну или чату IDE — сообщение не отправлено. "
+                    "Перейдите в актуальный топик из /windows или /chats (либо выполните /sync_topics).",
+                )
         return self.state.target_window_title, self.state.target_window_index, None
 
     def _resolve_target_for_callback(
@@ -2296,6 +2302,12 @@ class BotHandlers:
                     or self.state.find_window_topic_by_thread(tid)
                 ):
                     return self._resolve_target_for_message(msg)
+                if not conv_id:
+                    return (
+                        None,
+                        None,
+                        "⚠️ Этот топик не привязан ни к одному окну или чату IDE.",
+                    )
 
         if conv_id:
             t_title, t_idx, notice = self._resolve_target_for_conv_id(conv_id)
