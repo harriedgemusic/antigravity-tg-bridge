@@ -2338,23 +2338,39 @@ class BotHandlers:
     ) -> tuple[bool, str | None]:
         """If user writes inside a chat topic, make sure that exact chat is open in the IDE window."""
         wkey = str(cinfo.get("window_key") or "")
-        if not wkey or wkey.startswith("title:"):
-            return True, None
-        ws_last = await self.ide.read_workspace_last_conversations()
-        active_cid = ws_last.get(wkey.rstrip("/"))
-        if active_cid == chat_cid:
-            return True, None
         meta = await asyncio.to_thread(self.watcher.get_conversation_meta, chat_cid)
-        conv_title = (meta.title if (meta and meta.title) else str(cinfo.get("title") or "")).strip()
-        if not conv_title:
-            return True, None
-        ok_sw, sw_info = await self.ide.switch_to_conversation(t_title, t_idx, conv_title)
-        if ok_sw:
-            return True, None
+        candidates: list[str] = []
+        if meta and meta.title and meta.title.strip():
+            candidates.append(meta.title.strip())
+        saved_title = str(cinfo.get("title") or "").strip()
+        if saved_title and saved_title not in candidates:
+            candidates.append(saved_title)
+
+        if not candidates:
+            # No title available — only allow if workspaceStorage confirms this exact conversation.
+            if wkey and not wkey.startswith("title:"):
+                ws_last = await self.ide.read_workspace_last_conversations()
+                if ws_last.get(wkey.rstrip("/")) == chat_cid:
+                    return True, None
+            return (
+                False,
+                "⚠️ Не удалось определить название чата для переключения в IDE. "
+                "Выберите нужный чат в окне IDE и попробуйте снова.",
+            )
+
+        project_name = Path(wkey).name if (wkey and not wkey.startswith("title:")) else None
+        last_err = ""
+        for conv_title in candidates:
+            ok_sw, sw_info = await self.ide.switch_to_conversation(
+                t_title, t_idx, conv_title, project_name=project_name
+            )
+            if ok_sw:
+                return True, None
+            last_err = sw_info
         return (
             False,
-            f"⚠️ Не удалось открыть чат «{conv_title}» в окне IDE ({sw_info}). "
-            f"Выберите его в сайдбаре IDE и попробуйте снова.",
+            f"⚠️ Не удалось открыть чат «{candidates[0]}» в окне IDE ({last_err}). "
+            f"Выберите его в окне IDE и попробуйте снова.",
         )
 
     async def _with_topic_activation_guard(

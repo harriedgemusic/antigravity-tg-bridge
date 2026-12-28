@@ -2146,8 +2146,15 @@ function run(argv) {
         target_title: str | None,
         target_index: int | None,
         conv_title: str,
+        project_name: str | None = None,
     ) -> tuple[bool, str]:
-        """Ensure the requested conversation is open in the target IDE window by clicking its sidebar link."""
+        """Ensure the requested conversation is open in the target IDE window.
+
+        Checks the live AX active conversation first (opening the chat panel if hidden),
+        then matches an expanded sidebar AXLink, and finally falls back to the
+        "Search Conversations" popover (matching AXMenuItem by title + project name,
+        and filtering via the search AXComboBox if the chat isn't in the recent list).
+        """
         want_conv = " ".join((conv_title or "").split()).strip()
         if not want_conv:
             return False, "Не указано название чата."
@@ -2155,12 +2162,104 @@ function run(argv) {
         if err or not target:
             return False, err or "Окно не найдено."
 
+        proj = (project_name or target.project_name or "").strip()
+
         jxa = _JXA_COMMON + r'''
+function collectStaticTexts(rootEl, maxNodes) {
+    var texts = [];
+    var seen = 0;
+    var stack = [rootEl];
+    while (stack.length > 0 && seen < (maxNodes || 40)) {
+        var el = stack.pop();
+        seen++;
+        var role = getStr(el, "AXRole");
+        if (role === "AXStaticText") {
+            var v = (getStr(el, "AXValue") || getStr(el, "AXTitle") || getStr(el, "AXDescription")).replace(/\s+/g, " ").trim();
+            if (v) texts.push(v.toLowerCase());
+        }
+        var kids = getArr(el, "AXChildren");
+        if (kids) {
+            for (var i = kids.count - 1; i >= 0; i--) {
+                stack.push(kids.objectAtIndex(i));
+            }
+        }
+    }
+    return texts;
+}
+
+function findConversationControls(win) {
+    var out = {curConv: "", links: [], searchBtn: null, combo: null, walk: null};
+    out.walk = walkAX(win, {maxDepth: 80, maxNodes: 25000}, function(el) {
+        var role = getStr(el, "AXRole");
+        if (role === "AXButton" || role === "AXPopUpButton") {
+            var blbl = (getStr(el, "AXTitle") || getStr(el, "AXDescription") || getStr(el, "AXValue")).replace(/\s+/g, " ").trim();
+            if (!out.curConv && /^Conversation:\s*/i.test(blbl)) {
+                out.curConv = blbl.replace(/^Conversation:\s*/i, "").trim();
+            } else if (!out.searchBtn && /^Search Conversations$/i.test(blbl)) {
+                out.searchBtn = el;
+            }
+        } else if (role === "AXLink") {
+            var llbl = (getStr(el, "AXTitle") || getStr(el, "AXDescription") || getStr(el, "AXValue")).replace(/\s+/g, " ").trim();
+            if (llbl) out.links.push({el: el, label: llbl});
+        } else if (!out.combo && (role === "AXComboBox" || role === "AXTextField")) {
+            var ph = getStr(el, "AXPlaceholderValue");
+            if (ph && /search.*conversation/i.test(ph)) {
+                out.combo = el;
+            }
+        }
+        return true;
+    });
+    return out;
+}
+
+function findMatchingMenuItem(win, wantLow, projLow) {
+    var best = null;
+    var bestScore = 0;
+    walkAX(win, {maxDepth: 80, maxNodes: 25000}, function(el) {
+        if (getStr(el, "AXRole") !== "AXMenuItem") return true;
+        var lbl = (getStr(el, "AXTitle") || getStr(el, "AXDescription") || getStr(el, "AXValue")).replace(/\s+/g, " ").trim();
+        var lblLow = lbl.toLowerCase();
+        var texts = collectStaticTexts(el, 32);
+
+        var exactText = false;
+        var projExact = false;
+        for (var i = 0; i < texts.length; i++) {
+            if (texts[i] === wantLow) exactText = true;
+            if (projLow && texts[i] === projLow) projExact = true;
+        }
+        var prefixMatch = (lblLow === wantLow) || (lblLow.indexOf(wantLow + " ") === 0);
+        if (!exactText && !prefixMatch) return true;
+
+        var projMatch = false;
+        if (projLow) {
+            projMatch = projExact || (lblLow.indexOf(" " + projLow + " ") !== -1) ||
+                (lblLow.length > projLow.length && lblLow.slice(-projLow.length - 1) === (" " + projLow));
+        }
+
+        var score = 0;
+        if (exactText && projMatch) score = 4;
+        else if (exactText && !projLow) score = 3;
+        else if (prefixMatch && projMatch) score = 2;
+        else if (prefixMatch && !projLow) score = 1;
+        else if (exactText) score = 1; // fallback only if no project-matched entry exists
+
+        if (score > bestScore && hasAction(el, "AXPress")) {
+            bestScore = score;
+            best = {el: el, label: lbl, score: score};
+        }
+        return true;
+    });
+    return best;
+}
+
 function run(argv) {
     var appName = argv[0];
     var wantTitle = argv[1] || "";
     var wantConv = argv[2] || "";
+    var projName = (argv[3] || "").trim();
+    var doPasteFilter = argv[4] === "1";
     var wantLow = wantConv.toLowerCase();
+    var projLow = projName.toLowerCase();
 
     var app = findRunningApp(appName);
     if (!app) return JSON.stringify({ok: false, error: "NOT_RUNNING"});
@@ -2173,64 +2272,142 @@ function run(argv) {
         return JSON.stringify({ok: false, error: "NO_WINDOWS", ax_manual_err: axManual.err});
     }
     var win = ctx.info.win;
+    var finish = function(obj) {
+        obj.ax_manual_err = axManual.err;
+        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+        return JSON.stringify(obj);
+    };
 
-    var curConv = "";
-    var links = [];
-    var stats = walkAX(win, {maxDepth: 80, maxNodes: 25000}, function(el) {
-        var role = getStr(el, "AXRole");
-        if (role === "AXButton" || role === "AXPopUpButton") {
-            var blbl = (getStr(el, "AXTitle") || getStr(el, "AXDescription") || getStr(el, "AXValue")).replace(/\s+/g, " ").trim();
-            if (/^Conversation:\s*/i.test(blbl)) {
-                curConv = blbl.replace(/^Conversation:\s*/i, "").trim();
+    var controls = findConversationControls(win);
+
+    // If the chat panel is closed (no Conversation: button and no Search button), open it with Cmd+L.
+    if (!controls.curConv && !controls.searchBtn && controls.links.length === 0) {
+        sendKeyToPid(pid, 37, $.kCGEventFlagMaskCommand);
+        for (var o = 0; o < 4; o++) {
+            delay(0.25);
+            controls = findConversationControls(win);
+            if (controls.curConv || controls.searchBtn || controls.links.length > 0) break;
+        }
+        if (!controls.curConv && !controls.searchBtn && controls.links.length === 0) {
+            if (ctx.info.winCount > 1 && !ctx.info.isMain) {
+                try { $.AXUIElementSetAttributeValue(win, $("AXMain"), $(true)); } catch (e) {}
+                try { $.AXUIElementPerformAction(win, $("AXRaise")); } catch (e) {}
+                delay(0.15);
             }
-        } else if (role === "AXLink") {
-            var llbl = (getStr(el, "AXTitle") || getStr(el, "AXDescription") || getStr(el, "AXValue")).replace(/\s+/g, " ").trim();
-            if (llbl) links.push({el: el, label: llbl});
-        }
-        return true;
-    });
-
-    if (curConv && curConv.toLowerCase() === wantLow) {
-        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
-        return JSON.stringify({ok: true, status: "already_active", title: curConv, ax_manual_err: axManual.err, walk: stats});
-    }
-
-    var match = null;
-    for (var i = 0; i < links.length; i++) {
-        if (links[i].label.toLowerCase() === wantLow) { match = links[i]; break; }
-    }
-    if (!match) {
-        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
-        return JSON.stringify({ok: false, error: "CONV_NOT_FOUND", current: curConv, ax_manual_err: axManual.err, walk: stats});
-    }
-    if ($.AXUIElementPerformAction(match.el, $("AXPress")) !== 0) {
-        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
-        return JSON.stringify({ok: false, error: "PRESS_FAILED", ax_manual_err: axManual.err, walk: stats});
-    }
-
-    var activeAfter = "";
-    for (var attempt = 0; attempt < 6; attempt++) {
-        delay(0.2);
-        activeAfter = readActiveConversation(win).conversation;
-        if (activeAfter && activeAfter.toLowerCase() === wantLow) {
-            if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
-            return JSON.stringify({ok: true, status: "switched", title: activeAfter, ax_manual_err: axManual.err, walk: stats});
+            sendKeyToPid(pid, 37, $.kCGEventFlagMaskCommand);
+            for (var o2 = 0; o2 < 4; o2++) {
+                delay(0.25);
+                controls = findConversationControls(win);
+                if (controls.curConv || controls.searchBtn || controls.links.length > 0) break;
+            }
         }
     }
 
-    if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
-    return JSON.stringify({ok: false, error: "SWITCH_NOT_VERIFIED", current: activeAfter, ax_manual_err: axManual.err, walk: stats});
+    if (controls.curConv && controls.curConv.toLowerCase() === wantLow) {
+        return finish({ok: true, status: "already_active", title: controls.curConv, walk: controls.walk});
+    }
+
+    var verifySwitch = function(method) {
+        var activeAfter = "";
+        for (var attempt = 0; attempt < 8; attempt++) {
+            delay(0.2);
+            activeAfter = readActiveConversation(win).conversation;
+            if (activeAfter && activeAfter.toLowerCase() === wantLow) {
+                delay(0.15);
+                return finish({ok: true, status: method, title: activeAfter, walk: controls.walk});
+            }
+        }
+        return finish({ok: false, error: "SWITCH_NOT_VERIFIED", current: activeAfter, walk: controls.walk});
+    };
+
+    // Strategy 1: expanded sidebar AXLink
+    var linkMatch = null;
+    for (var i = 0; i < controls.links.length; i++) {
+        if (controls.links[i].label.toLowerCase() === wantLow) { linkMatch = controls.links[i]; break; }
+    }
+    if (linkMatch) {
+        if ($.AXUIElementPerformAction(linkMatch.el, $("AXPress")) === 0) {
+            return verifySwitch("switched_link");
+        }
+    }
+
+    // Strategy 2: Search Conversations popover (AXMenuItem matching title + project)
+    if (!controls.searchBtn) {
+        return finish({ok: false, error: "CONV_NOT_FOUND", current: controls.curConv, walk: controls.walk});
+    }
+    if ($.AXUIElementPerformAction(controls.searchBtn, $("AXPress")) !== 0) {
+        return finish({ok: false, error: "SEARCH_OPEN_FAILED", current: controls.curConv, walk: controls.walk});
+    }
+    delay(0.45);
+
+    var itemMatch = findMatchingMenuItem(win, wantLow, projLow);
+    if (!itemMatch && doPasteFilter) {
+        var afterOpen = findConversationControls(win);
+        if (afterOpen.combo) {
+            try { $.AXUIElementSetAttributeValue(afterOpen.combo, $("AXFocused"), $(true)); } catch (e) {}
+            delay(0.1);
+            sendKeyToPid(pid, 9, $.kCGEventFlagMaskCommand);
+            delay(0.45);
+            itemMatch = findMatchingMenuItem(win, wantLow, projLow);
+        }
+    }
+
+    if (!itemMatch) {
+        sendKeyToPid(pid, 53, 0);
+        delay(0.1);
+        return finish({ok: false, error: "CONV_NOT_FOUND", current: controls.curConv, walk: controls.walk});
+    }
+    if ($.AXUIElementPerformAction(itemMatch.el, $("AXPress")) !== 0) {
+        sendKeyToPid(pid, 53, 0);
+        delay(0.1);
+        return finish({ok: false, error: "PRESS_FAILED", walk: controls.walk});
+    }
+    return verifySwitch("switched_search");
 }
 '''
-        rc, out, jerr = self._run_osascript(
-            jxa, [self.cfg.app_name, target.title, want_conv], lang="JavaScript", timeout=14
-        )
+        def _invoke(do_paste_filter: bool) -> tuple[int, str, str]:
+            return self._run_osascript(
+                jxa,
+                [self.cfg.app_name, target.title, want_conv, proj, "1" if do_paste_filter else "0"],
+                lang="JavaScript",
+                timeout=20,
+            )
+
+        # First try without touching clipboard (works for all recent chats).
+        rc, out, jerr = _invoke(False)
+        parsed_res: dict[str, Any] | None = None
+        if rc == 0 and out:
+            try:
+                parsed_res = json.loads(out)
+            except Exception:
+                parsed_res = None
+
+        # Retry once with clipboard-paste filtering if the chat wasn't in the initial list.
+        if parsed_res and not parsed_res.get("ok") and parsed_res.get("error") == "CONV_NOT_FOUND":
+            prev_clip = self._get_clipboard_text() if self.cfg.restore_clipboard else None
+            did_modify_clip = False
+            expected_cc: int | None = None
+            try:
+                if self._set_clipboard_text(want_conv):
+                    did_modify_clip = True
+                    expected_cc = self._get_clipboard_change_count()
+                    rc2, out2, jerr2 = _invoke(True)
+                    if rc2 == 0 and out2:
+                        try:
+                            parsed_res = json.loads(out2)
+                            rc, out, jerr = rc2, out2, jerr2
+                        except Exception:
+                            pass
+            finally:
+                if did_modify_clip and prev_clip is not None:
+                    time.sleep(0.2)
+                    self._restore_clipboard_if_unchanged(prev_clip, expected_cc)
+
         if rc != 0 or not out:
             return False, jerr or out or "osascript error"
-        try:
-            res = json.loads(out)
-        except Exception:
+        if parsed_res is None:
             return False, out[:160]
+        res = parsed_res
         if res.get("ax_manual_err"):
             log.debug("AXManualAccessibility returned err=%s", res.get("ax_manual_err"))
         self._log_walk_truncation("switch_to_conversation", res.get("walk"))
@@ -2247,10 +2424,15 @@ function run(argv) {
         target_title: str | None,
         target_index: int | None,
         conv_title: str,
+        project_name: str | None = None,
     ) -> tuple[bool, str]:
         async with self.gui_lock:
             return await asyncio.to_thread(
-                self._switch_to_conversation_sync, target_title, target_index, conv_title
+                self._switch_to_conversation_sync,
+                target_title,
+                target_index,
+                conv_title,
+                project_name,
             )
 
     def _press_ide_button_sync(

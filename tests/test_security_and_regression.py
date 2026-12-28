@@ -869,6 +869,54 @@ class HandlersAndBotTests(unittest.IsolatedAsyncioTestCase):
             hd.clear_chat_history.assert_not_awaited()
             hd.send_last_ide_messages.assert_not_awaited()
 
+    async def test_chat_topic_routing_always_verifies_live_chat_and_fallback_title(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            st = state_mod.BridgeState(root / "rt/state.json")
+            st.window_topics["/repos/proj"] = {"thread_id": 10, "title": "proj — main.py", "closed": False}
+            st.chat_topics["cid-1"] = {
+                "thread_id": 20,
+                "window_key": "/repos/proj",
+                "title": "Saved Chat Title",
+                "closed": False,
+            }
+            cfg = config_mod.Config(
+                bot_token="123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                allowed_user_ids={1},
+                forum_chat_id=-1001,
+                runtime_dir=root / "rt",
+                inbox_dir=root / "rt/inbox",
+                state_file=root / "rt/state.json",
+            )
+            ide = SimpleNamespace(
+                # Stale workspaceStorage claims cid-1 is already active, yet live switch must still verify!
+                read_workspace_last_conversations=AsyncMock(return_value={"/repos/proj": "cid-1"}),
+                switch_to_conversation=AsyncMock(side_effect=[(False, "CONV_NOT_FOUND"), (True, "Saved Chat Title")]),
+                paste_text_to_prompt=AsyncMock(return_value=(True, "proj — main.py")),
+            )
+            watcher = SimpleNamespace(
+                get_conversation_meta=lambda _cid: SimpleNamespace(title="Updated DB Title"),
+            )
+            h = handlers.BotHandlers(SimpleNamespace(), cfg, st, ide, watcher)
+            h.send_temp_info = AsyncMock()
+            h._reply_mdv2 = AsyncMock()
+
+            msg = SimpleNamespace(
+                from_user=SimpleNamespace(id=1),
+                chat=SimpleNamespace(id=-1001, type="supergroup"),
+                message_id=77,
+                message_thread_id=20,
+                text="hello topic",
+                entities=None,
+            )
+            ok = await h._forward_text_to_ide(msg, "hello topic")
+            self.assertTrue(ok)
+            self.assertEqual(ide.switch_to_conversation.await_count, 2)
+            ide.switch_to_conversation.assert_any_await("proj — main.py", None, "Updated DB Title", project_name="proj")
+            ide.switch_to_conversation.assert_any_await("proj — main.py", None, "Saved Chat Title", project_name="proj")
+            ide.paste_text_to_prompt.assert_awaited_once()
+            self.assertEqual(ide.paste_text_to_prompt.call_args.kwargs["target_title"], "proj — main.py")
+
     async def test_deleted_chat_deletes_topic_while_archived_only_closes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
