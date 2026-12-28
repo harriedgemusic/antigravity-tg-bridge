@@ -1,0 +1,2584 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import sqlite3
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+from config import Config
+from formatting import is_image_path
+
+log = logging.getLogger(__name__)
+
+# Shared JXA (JavaScript for Automation) helpers for background & minimized IDE interaction.
+# Uses documented macOS Accessibility (ApplicationServices), AppKit (NSWorkspace),
+# and CoreGraphics (CGWindowListCopyWindowInfo / CGEventPostToPid) APIs.
+_JXA_COMMON = r'''
+ObjC.import("ApplicationServices");
+ObjC.import("Cocoa");
+ObjC.import("CoreGraphics");
+
+var _EXCLUDED_APP_TOKENS = [".helper", ".xpc.", ".shipit", "safariprovider", "themewidget"];
+
+function getAttrObj(el, name) {
+    if (!el) return null;
+    try {
+        var ref = Ref();
+        if ($.AXUIElementCopyAttributeValue(el, $(name), ref) === 0 && ref[0]) {
+            return ObjC.castRefToObject(ref[0]);
+        }
+    } catch (e) {}
+    return null;
+}
+
+function getStr(el, name) {
+    var o = getAttrObj(el, name);
+    try {
+        if (o && o.js !== undefined && typeof o.js === "string") return o.js;
+    } catch (e) {}
+    return "";
+}
+
+function getBool(el, name) {
+    var o = getAttrObj(el, name);
+    try {
+        if (o && o.js !== undefined) return Boolean(o.js);
+    } catch (e) {}
+    return null;
+}
+
+function getArr(el, name) {
+    return getAttrObj(el, name);
+}
+
+function getEl(el, name) {
+    return getAttrObj(el, name);
+}
+
+function hasAction(el, actionName) {
+    if (!el || !actionName) return false;
+    try {
+        var ref = Ref();
+        if ($.AXUIElementCopyActionNames(el, ref) === 0 && ref[0]) {
+            var arr = ObjC.castRefToObject(ref[0]);
+            for (var i = 0; i < arr.count; i++) {
+                var name = ObjC.unwrap(arr.objectAtIndex(i));
+                if (name === actionName) return true;
+            }
+        }
+    } catch (e) {}
+    return false;
+}
+
+function enableManualAccessibility(root) {
+    if (!root) return {ok: false, err: -1};
+    try {
+        var err = Number($.AXUIElementSetAttributeValue(root, $("AXManualAccessibility"), $(true)));
+        if (err === 0) {
+            delay(0.15);
+            return {ok: true, err: 0};
+        }
+        return {ok: false, err: err};
+    } catch (e) {
+        return {ok: false, err: -1};
+    }
+}
+
+function unwrapNSString(val) {
+    try {
+        if (!val) return "";
+        var unwrapped = ObjC.unwrap(val);
+        if (typeof unwrapped === "string") return unwrapped;
+        return unwrapped !== undefined && unwrapped !== null ? String(unwrapped) : "";
+    } catch (e) {
+        return "";
+    }
+}
+
+function isExcludedBundleId(bidLow) {
+    if (!bidLow) return false;
+    for (var i = 0; i < _EXCLUDED_APP_TOKENS.length; i++) {
+        if (bidLow.indexOf(_EXCLUDED_APP_TOKENS[i]) !== -1) return true;
+    }
+    return false;
+}
+
+function findRunningApp(appName) {
+    var apps = $.NSWorkspace.sharedWorkspace.runningApplications;
+    var want = String(appName || "");
+    var low = want.toLowerCase();
+    var fallback = null;
+    for (var i = 0; i < apps.count; i++) {
+        var app = apps.objectAtIndex(i);
+        try {
+            if (app.terminated || app.isTerminated) continue;
+        } catch (e) {}
+        var nm = unwrapNSString(app.localizedName);
+        var bid = unwrapNSString(app.bundleIdentifier);
+        var bidLow = bid.toLowerCase();
+        if (isExcludedBundleId(bidLow)) continue;
+        if (bidLow === "com.google.antigravity-ide") return app;
+        if (want && nm === want) return app;
+        if (!fallback && (
+            (low && nm.toLowerCase() === low) ||
+            bidLow.indexOf("antigravity-ide") !== -1
+        )) {
+            fallback = app;
+        }
+    }
+    return fallback;
+}
+
+function getFrontApp() {
+    try { return $.NSWorkspace.sharedWorkspace.frontmostApplication; } catch (e) { return null; }
+}
+
+function getAppPid(app) {
+    try { return app ? Number(app.processIdentifier) : 0; } catch (e) { return 0; }
+}
+
+function isAppActive(app) {
+    try { return app ? Boolean(app.isActive) : false; } catch (e) { return false; }
+}
+
+function restoreFrontApp(prevApp, targetPid) {
+    if (!prevApp) return;
+    var prevPid = getAppPid(prevApp);
+    if (!prevPid || prevPid === targetPid) return;
+    try {
+        var cur = getFrontApp();
+        if (getAppPid(cur) === targetPid) {
+            prevApp.activateWithOptions(2); // NSApplicationActivateIgnoringOtherApps
+        }
+    } catch (e) {}
+}
+
+function isSameElement(a, b) {
+    if (!a || !b) return false;
+    try { return Boolean($.CFEqual(a, b)); } catch (e) { return false; }
+}
+
+function containsElement(list, el) {
+    if (!el || !list) return false;
+    for (var i = 0; i < list.length; i++) {
+        if (isSameElement(list[i], el)) return true;
+    }
+    return false;
+}
+
+function walkAX(root, opts, visitor) {
+    var maxDepth = (opts && opts.maxDepth) ? opts.maxDepth : 80;
+    var maxNodes = (opts && opts.maxNodes) ? opts.maxNodes : 25000;
+    var visited = 0;
+    var truncated = false;
+    var reason = "";
+    var ancestors = [];
+
+    function step(el, depth) {
+        if (!el) return true;
+        if (depth > maxDepth) {
+            truncated = true;
+            if (!reason) reason = "max_depth";
+            return true;
+        }
+        if (visited >= maxNodes) {
+            truncated = true;
+            reason = "max_nodes";
+            return false;
+        }
+        if (containsElement(ancestors, el)) {
+            truncated = true;
+            if (!reason) reason = "cycle";
+            return true;
+        }
+        visited++;
+        var keepGoing = visitor(el, depth, ancestors);
+        if (keepGoing === false) return false;
+        var ch = getArr(el, "AXChildren");
+        if (ch) {
+            ancestors.push(el);
+            try {
+                for (var i = 0; i < ch.count; i++) {
+                    if (step(ch.objectAtIndex(i), depth + 1) === false) {
+                        return false;
+                    }
+                }
+            } finally {
+                ancestors.pop();
+            }
+        }
+        return true;
+    }
+
+    step(root, 0);
+    return {visited: visited, truncated: truncated, reason: reason};
+}
+
+function findWindowMenuItems(root) {
+    var results = [];
+    var mb = getEl(root, "AXMenuBar");
+    if (!mb) return results;
+    var mbItems = getArr(mb, "AXChildren");
+    if (!mbItems) return results;
+    for (var m = 0; m < mbItems.count; m++) {
+        var topItem = mbItems.objectAtIndex(m);
+        var subs = getArr(topItem, "AXChildren");
+        if (!subs || subs.count === 0) continue;
+        var menuItems = getArr(subs.objectAtIndex(0), "AXChildren");
+        if (!menuItems) continue;
+        for (var k = 0; k < menuItems.count; k++) {
+            var it = menuItems.objectAtIndex(k);
+            var ident = getStr(it, "AXIdentifier");
+            if (ident === "makeKeyAndOrderFront:") {
+                var t = getStr(it, "AXTitle").trim();
+                if (t) {
+                    results.push({
+                        el: it,
+                        title: t,
+                        mark: getStr(it, "AXMenuItemMarkChar")
+                    });
+                }
+            }
+        }
+    }
+    return results;
+}
+
+function listCGWindows(pid) {
+    var out = [];
+    try {
+        var ref = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionAll, $.kCGNullWindowID);
+        if (!ref) return out;
+        var arr = ObjC.castRefToObject(ref);
+        for (var i = 0; i < arr.count; i++) {
+            var d = ObjC.deepUnwrap(arr.objectAtIndex(i));
+            if (Number(d.kCGWindowOwnerPID) !== pid) continue;
+            if (Number(d.kCGWindowLayer) !== 0) continue;
+            var nm = String(d.kCGWindowName || "").trim();
+            if (!nm) continue;
+            var b = d.kCGWindowBounds || {};
+            var w = Number(b.Width || 0);
+            var h = Number(b.Height || 0);
+            if (w < 100 || h < 45) continue;
+            out.push({
+                id: Number(d.kCGWindowNumber || 0),
+                title: nm,
+                onScreen: Boolean(d.kCGWindowIsOnscreen)
+            });
+        }
+    } catch (e) {}
+    return out;
+}
+
+function isStandardWindow(win) {
+    if (!win) return false;
+    var sr = getStr(win, "AXSubrole");
+    return !sr || sr === "AXStandardWindow";
+}
+
+function findAXWindowDirect(root, wantTitle) {
+    var wins = getArr(root, "AXWindows");
+    var stdCount = 0;
+    var firstStd = null;
+    var mainStd = null;
+    if (wins && wins.count > 0) {
+        for (var w = 0; w < wins.count; w++) {
+            var cand = wins.objectAtIndex(w);
+            if (!isStandardWindow(cand)) continue;
+            stdCount++;
+            var ct = getStr(cand, "AXTitle").trim();
+            var isMain = getBool(cand, "AXMain") === true;
+            if (!firstStd) firstStd = cand;
+            if (!mainStd && isMain) mainStd = cand;
+            if (wantTitle && ct === wantTitle) {
+                return {
+                    win: cand,
+                    title: wantTitle,
+                    minimized: getBool(cand, "AXMinimized") === true,
+                    isMain: isMain,
+                    winCount: stdCount,
+                    source: "AXWindows"
+                };
+            }
+        }
+        if (!wantTitle && (mainStd || firstStd)) {
+            var chosen = mainStd || firstStd;
+            return {
+                win: chosen,
+                title: getStr(chosen, "AXTitle").trim(),
+                minimized: getBool(chosen, "AXMinimized") === true,
+                isMain: getBool(chosen, "AXMain") === true,
+                winCount: stdCount,
+                source: "AXWindows"
+            };
+        }
+    }
+
+    // Works even when AXWindows is empty (other Space, Stage Manager, hidden, minimized)
+    var extras = ["AXMainWindow", "AXFocusedWindow"];
+    for (var e = 0; e < extras.length; e++) {
+        var ew = getEl(root, extras[e]);
+        if (!ew || !isStandardWindow(ew)) continue;
+        var et = getStr(ew, "AXTitle").trim();
+        if (!wantTitle || et === wantTitle) {
+            return {
+                win: ew,
+                title: et,
+                minimized: getBool(ew, "AXMinimized") === true,
+                isMain: extras[e] === "AXMainWindow" || getBool(ew, "AXMain") === true,
+                winCount: stdCount,
+                source: extras[e]
+            };
+        }
+    }
+    return null;
+}
+
+function unminimizeAndRaise(win) {
+    if (!win) return;
+    if (getBool(win, "AXMinimized") === true) {
+        try { $.AXUIElementSetAttributeValue(win, $("AXMinimized"), $(false)); } catch (e) {}
+        delay(0.3);
+    }
+    try { $.AXUIElementSetAttributeValue(win, $("AXMain"), $(true)); } catch (e) {}
+    try { $.AXUIElementPerformAction(win, $("AXRaise")); } catch (e) {}
+}
+
+function ensureTargetWindow(root, app, pid, wantTitle, allowMenuSwitch, makeKey) {
+    var prevApp = getFrontApp();
+    var wasActive = isAppActive(app);
+    var res = findAXWindowDirect(root, wantTitle);
+    var didMenuSwitch = false;
+
+    if (res && makeKey) {
+        if (res.minimized) {
+            unminimizeAndRaise(res.win);
+            res.minimized = getBool(res.win, "AXMinimized") === true;
+        } else if (res.winCount > 1 && !res.isMain) {
+            try { $.AXUIElementSetAttributeValue(res.win, $("AXMain"), $(true)); } catch (e) {}
+            try { $.AXUIElementPerformAction(res.win, $("AXRaise")); } catch (e) {}
+            delay(0.15);
+            res.isMain = getBool(res.win, "AXMain") === true;
+        }
+    }
+
+    if (!res && allowMenuSwitch && wantTitle) {
+        var menuItems = findWindowMenuItems(root);
+        var match = null;
+        for (var i = 0; i < menuItems.length; i++) {
+            if (menuItems[i].title === wantTitle) {
+                match = menuItems[i];
+                break;
+            }
+        }
+        if (match) {
+            $.AXUIElementPerformAction(match.el, $("AXPress"));
+            didMenuSwitch = true;
+            for (var attempt = 0; attempt < 8; attempt++) {
+                delay(0.15);
+                res = findAXWindowDirect(root, wantTitle);
+                if (res) break;
+            }
+            if (res && makeKey) {
+                unminimizeAndRaise(res.win);
+            }
+        }
+    }
+
+    // Fallback: if makeKey was requested and AXMain still isn't true on a multi-window setup, try Window menu
+    if (res && makeKey && !res.isMain && wantTitle && allowMenuSwitch && !didMenuSwitch) {
+        var items2 = findWindowMenuItems(root);
+        for (var j = 0; j < items2.length; j++) {
+            if (items2[j].title === wantTitle) {
+                $.AXUIElementPerformAction(items2[j].el, $("AXPress"));
+                delay(0.2);
+                var refreshed = findAXWindowDirect(root, wantTitle);
+                if (refreshed) res = refreshed;
+                break;
+            }
+        }
+    }
+
+    return {
+        info: res,
+        prevApp: prevApp,
+        wasActive: wasActive
+    };
+}
+
+function sendKeyToPid(pid, keyCode, flags) {
+    if (!pid) return false;
+    var down = $.CGEventCreateKeyboardEvent(null, keyCode, true);
+    var up = $.CGEventCreateKeyboardEvent(null, keyCode, false);
+    if (!down || !up) return false;
+    var mask = flags || 0;
+    $.CGEventSetFlags(down, mask);
+    $.CGEventSetFlags(up, mask);
+    $.CGEventPostToPid(pid, down);
+    delay(0.03);
+    $.CGEventPostToPid(pid, up);
+    return true;
+}
+
+function pressEditPasteMenu(root) {
+    var mb = getEl(root, "AXMenuBar");
+    if (!mb) return false;
+    var mbItems = getArr(mb, "AXChildren");
+    if (!mbItems) return false;
+    for (var m = 0; m < mbItems.count; m++) {
+        var subs = getArr(mbItems.objectAtIndex(m), "AXChildren");
+        if (!subs || subs.count === 0) continue;
+        var items = getArr(subs.objectAtIndex(0), "AXChildren");
+        if (!items) continue;
+        for (var k = 0; k < items.count; k++) {
+            var it = items.objectAtIndex(k);
+            var ident = getStr(it, "AXIdentifier");
+            var title = getStr(it, "AXTitle");
+            if (ident === "paste:" || /^(Paste|Вставить)$/i.test(title)) {
+                return $.AXUIElementPerformAction(it, $("AXPress")) === 0;
+            }
+        }
+    }
+    return false;
+}
+
+function findPairedSendButton(ta) {
+    if (!ta) return null;
+    var ancestor = ta;
+    for (var up = 0; up < 8; up++) {
+        ancestor = getEl(ancestor, "AXParent");
+        if (!ancestor) break;
+        var foundBtn = null;
+        var taCount = 0;
+        walkAX(ancestor, {maxDepth: 10, maxNodes: 400}, function(node) {
+            var r = getStr(node, "AXRole");
+            if (r === "AXTextArea") {
+                taCount++;
+            } else if (r === "AXButton" && !foundBtn) {
+                var lbl = (getStr(node, "AXTitle") || getStr(node, "AXDescription")).replace(/\s+/g, " ").trim();
+                if (/^(send message|submit|send)$/i.test(lbl)) {
+                    foundBtn = node;
+                }
+            }
+            return true;
+        });
+        if (foundBtn && taCount <= 1) {
+            return foundBtn;
+        }
+        if (taCount > 1) break;
+    }
+    return null;
+}
+
+function findPromptAndSend(win) {
+    var candidates = [];
+    var stats = walkAX(win, {maxDepth: 80, maxNodes: 25000}, function(el, depth) {
+        if (getStr(el, "AXRole") === "AXTextArea") {
+            var desc = getStr(el, "AXDescription").trim();
+            var title = getStr(el, "AXTitle").trim();
+            var ph = getStr(el, "AXPlaceholderValue").trim();
+            var label = desc || title || ph;
+            var score = 0;
+            var pairedBtn = null;
+            if (/^message input$/i.test(desc)) score = 100;
+            else if (/message input/i.test(label)) score = 80;
+            else if (/(message|ask|prompt|введите|сообщение|chat|follow.?up|reply|запрос|чат)/i.test(label)) score = 50;
+            else {
+                pairedBtn = findPairedSendButton(el);
+                if (pairedBtn) score = 25;
+            }
+            if (score > 0) {
+                candidates.push({el: el, label: label, score: score, depth: depth, sendBtn: pairedBtn});
+            }
+        }
+        return true;
+    });
+    if (candidates.length === 0) return {ta: null, sendBtn: null, walk: stats};
+    candidates.sort(function(a, b) {
+        if (b.score !== a.score) return b.score - a.score;
+        return a.depth - b.depth;
+    });
+    var chosen = candidates[0];
+    var sendBtn = chosen.sendBtn || findPairedSendButton(chosen.el);
+    return {ta: chosen.el, sendBtn: sendBtn, walk: stats};
+}
+
+function readActiveConversation(win) {
+    var curConv = "";
+    var stats = walkAX(win, {maxDepth: 80, maxNodes: 25000}, function(el) {
+        var role = getStr(el, "AXRole");
+        if (role === "AXButton" || role === "AXPopUpButton") {
+            var blbl = (getStr(el, "AXTitle") || getStr(el, "AXDescription") || getStr(el, "AXValue")).replace(/\s+/g, " ").trim();
+            if (/^Conversation:\s*/i.test(blbl)) {
+                curConv = blbl.replace(/^Conversation:\s*/i, "").trim();
+                return false;
+            }
+        }
+        return true;
+    });
+    return {conversation: curConv, walk: stats};
+}
+'''
+
+
+SYSTEM_DIALOG_TITLES = {
+    "open folder",
+    "open file",
+    "open workspace",
+    "open",
+    "save",
+    "save as",
+    "select folder",
+    "choose folder",
+    "choose file",
+    "find",
+    "replace",
+    "colors",
+    "color",
+    "fonts",
+    "font",
+    "открыть папку",
+    "открыть файл",
+    "открыть",
+    "сохранить",
+    "сохранить как",
+    "выбрать папку",
+    "выбрать файл",
+    "поиск",
+    "замена",
+    "цвета",
+    "шрифты",
+}
+
+_KNOWN_FILE_EXTENSIONS = frozenset(
+    {
+        ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx",
+        ".json", ".jsonc", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env",
+        ".md", ".mdx", ".rst", ".txt", ".log", ".csv", ".tsv", ".xml", ".html", ".htm",
+        ".css", ".scss", ".sass", ".less", ".vue", ".svelte", ".astro", ".graphql", ".gql",
+        ".sql", ".sh", ".bash", ".zsh", ".fish", ".ps1", ".bat", ".cmd", ".rs", ".go",
+        ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hxx", ".m", ".mm", ".swift", ".kt",
+        ".kts", ".java", ".gradle", ".properties", ".cs", ".fs", ".rb", ".php", ".lua",
+        ".pl", ".r", ".dart", ".ex", ".exs", ".erl", ".zig", ".nim", ".proto", ".cmake",
+        ".lock", ".ipynb", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp",
+        ".ico", ".bmp", ".tiff", ".mp3", ".wav", ".mp4", ".mov", ".zip", ".tar", ".gz",
+        ".wasm", ".map", ".bak", ".tmp", ".diff", ".patch", ".plist", ".xcconfig",
+        ".xcodeproj", ".xcworkspace", ".pbxproj", ".storyboard", ".xib", ".entitlements",
+    }
+)
+_KNOWN_DOTLESS_FILES = frozenset(
+    {
+        "makefile", "dockerfile", "containerfile", "jenkinsfile", "podfile", "procfile",
+        "gemfile", "rakefile", "vagrantfile", "license", "notice", "readme", "changelog",
+        "authors", "contributing", "cmakelists", "pipfile", "brewfile", "justfile",
+    }
+)
+
+
+def _is_system_dialog_title(title: str) -> bool:
+    return title.strip().lower() in SYSTEM_DIALOG_TITLES
+
+
+@dataclass
+class IDEWindow:
+    index: int  # 1-based window index
+    title: str
+    project_name: str | None = None
+    project_path: str | None = None
+    is_front: bool = False
+    is_minimized: bool = False
+
+    @property
+    def display_label(self) -> str:
+        prefix = f"#{self.index} 🗕 " if self.is_minimized else f"#{self.index} "
+        if self.project_name:
+            if self.title == self.project_name:
+                return f"{prefix}📁 {self.project_name}"
+            return f"{prefix}📁 {self.project_name} ({self.title})"
+        return f"{prefix}🪟 {self.title or 'Без названия'}"
+
+
+def _safe_resolve_path(path: Path | str) -> Path | None:
+    try:
+        return Path(path).resolve()
+    except (ValueError, OSError, RuntimeError):
+        return None
+
+
+def _file_uri_to_path(uri: str | None) -> str | None:
+    if not uri:
+        return None
+    if uri.startswith("file://"):
+        parsed = urlparse(uri)
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            log.debug("Ignoring non-local file URI host: %s", uri)
+            return None
+        path = unquote(parsed.path)
+        return path or None
+    return uri
+
+
+def _split_title_parts(title: str, default_app_name: str) -> list[str]:
+    t = title.strip()
+    if not t or t == default_app_name or t == "Welcome" or t == "Antigravity":
+        return []
+    for sep in (" — ", " - "):
+        if sep in t:
+            return [p.strip() for p in t.split(sep) if p.strip() and p.strip() != default_app_name]
+    return [t]
+
+
+def _looks_like_filename(part: str) -> bool:
+    name = Path(part).name
+    low = name.lower()
+    if low in _KNOWN_DOTLESS_FILES:
+        return True
+    suffix = Path(name).suffix.lower()
+    if suffix and suffix in _KNOWN_FILE_EXTENSIONS:
+        return True
+    return False
+
+
+def _resolve_project_from_title(
+    title: str, default_app_name: str, project_map: dict[str, str]
+) -> tuple[str | None, str | None]:
+    """Extract (project_name, project_path) from IDE window title.
+
+    Handles both 'filename — folderName' (VS Code classic) and 'folderName — filename'
+    (Antigravity IDE macOS title format) without mistaking dot-folders (e.g. 'next.js',
+    'my.app', 'v2.0') for filenames.
+    """
+    parts = _split_title_parts(title, default_app_name)
+    if not parts:
+        return None, None
+    # 1. Exact match in known project_map (folders from storage.json & PROJECTS_ROOTS)
+    for part in parts:
+        p = project_map.get(part.lower())
+        if p:
+            return Path(p).name, p
+    # 2. Prefer part that does not look like a known file when multiple parts exist
+    if len(parts) >= 2:
+        non_files = [p for p in parts if not _looks_like_filename(p)]
+        if non_files:
+            return non_files[0], None
+        # Both parts look like known filenames (e.g. 'next.js — page.tsx'):
+        # Antigravity IDE macOS titles place folder name first.
+        return parts[0], None
+    return parts[0], None
+
+
+class IDEController:
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.gui_lock = asyncio.Lock()
+        self.last_list_ok: bool = False
+
+    def _run_osascript(
+        self,
+        script: str,
+        args: list[str] | None = None,
+        lang: str = "AppleScript",
+        timeout: int = 12,
+        *,
+        strip: bool = True,
+    ) -> tuple[int, str, str]:
+        cmd = ["osascript"]
+        if lang.lower() == "javascript":
+            cmd += ["-l", "JavaScript"]
+        cmd += ["-e", script]
+        if args:
+            cmd.append("--")
+            cmd.extend(args)
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+            out = proc.stdout.strip() if strip else proc.stdout
+            return proc.returncode, out, proc.stderr.strip()
+        except subprocess.TimeoutExpired:
+            return 124, "", "osascript timed out"
+        except Exception as exc:
+            return 1, "", str(exc)
+
+    def _load_storage(self) -> dict[str, Any]:
+        if not self.cfg.storage_json.exists():
+            return {}
+        try:
+            return json.loads(self.cfg.storage_json.read_text(encoding="utf-8"))
+        except Exception as exc:
+            log.warning("Failed to read storage.json: %s", exc)
+            return {}
+
+    def _allowed_fs_roots(self) -> list[Path]:
+        roots: list[Path] = []
+        seen: set[str] = set()
+        candidates = [*self.cfg.projects_roots, self.cfg.browser_default_dir]
+        for cand in candidates:
+            resolved = _safe_resolve_path(cand)
+            if resolved is None:
+                continue
+            key = str(resolved)
+            if key not in seen:
+                seen.add(key)
+                roots.append(resolved)
+        return roots
+
+    def _is_path_allowed(self, target: Path) -> bool:
+        if getattr(self.cfg, "allow_unrestricted_fs", False):
+            return True
+        resolved = _safe_resolve_path(target)
+        if resolved is None:
+            return False
+        for root in self._allowed_fs_roots():
+            try:
+                if resolved.is_relative_to(root):
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _is_ide_cli_executable(self) -> bool:
+        try:
+            return self.cfg.ide_cli.is_file() and os.access(self.cfg.ide_cli, os.X_OK)
+        except OSError:
+            return False
+
+    def _known_project_map(self) -> dict[str, str]:
+        """Map lowercase folder basename -> full path, preferring active windows and omitting collisions."""
+        mapping: dict[str, str] = {}
+        storage = self._load_storage()
+
+        def apply_tier(paths: list[str]) -> None:
+            tier_map: dict[str, str] = {}
+            tier_collisions: set[str] = set()
+            for raw_p in paths:
+                resolved = _safe_resolve_path(raw_p)
+                if resolved is None or not resolved.is_dir():
+                    continue
+                key = resolved.name.lower()
+                if not key or key in mapping or key in tier_collisions:
+                    continue
+                val = str(resolved)
+                prev = tier_map.get(key)
+                if prev is not None and prev != val:
+                    log.debug("Basename collision for project %r: %s vs %s", key, prev, val)
+                    tier_map.pop(key, None)
+                    tier_collisions.add(key)
+                    continue
+                tier_map[key] = val
+            mapping.update(tier_map)
+
+        # Tier 1: active/open workspaces (windowsState.openedWindows, backupWorkspaces.folders)
+        tier1: list[str] = []
+        for win in storage.get("windowsState", {}).get("openedWindows", []):
+            p = _file_uri_to_path(win.get("folder"))
+            if p:
+                tier1.append(p)
+        for item in storage.get("backupWorkspaces", {}).get("folders", []):
+            p = _file_uri_to_path(item.get("folderUri"))
+            if p:
+                tier1.append(p)
+        apply_tier(tier1)
+
+        # Tier 2: profileAssociations.workspaces
+        tier2: list[str] = []
+        for uri in storage.get("profileAssociations", {}).get("workspaces", {}).keys():
+            p = _file_uri_to_path(uri)
+            if p:
+                tier2.append(p)
+        apply_tier(tier2)
+
+        # Tier 3: configured PROJECTS_ROOTS
+        tier3: list[str] = []
+        for root in self.cfg.projects_roots:
+            if not root.is_dir():
+                continue
+            try:
+                for child in root.iterdir():
+                    if child.is_dir() and not child.name.startswith("."):
+                        tier3.append(str(child))
+            except OSError:
+                pass
+        apply_tier(tier3)
+        return mapping
+
+    def _submit_flags_mask(self, submit_key: str | None) -> int:
+        skey = (submit_key or self.cfg.submit_key or "ctrl+enter").strip().lower()
+        if skey in ("ctrl+enter", "control+enter", "ctrl+return"):
+            return 1 << 18  # kCGEventFlagMaskControl
+        if skey in ("cmd+enter", "command+enter", "cmd+return"):
+            return 1 << 20  # kCGEventFlagMaskCommand
+        if skey in ("enter", "return"):
+            return 0
+        log.warning("Unrecognized submit_key=%r; defaulting to plain Return (flags=0)", skey)
+        return 0
+
+    def _log_walk_truncation(self, context: str, walk_info: Any) -> None:
+        if isinstance(walk_info, dict) and walk_info.get("truncated"):
+            log.debug(
+                "AX walk truncated in %s (visited=%s, reason=%s)",
+                context,
+                walk_info.get("visited"),
+                walk_info.get("reason"),
+            )
+
+    def list_windows_checked_sync(self) -> tuple[list[IDEWindow], bool]:
+        """List ALL Antigravity IDE windows and return (windows, ok) for this call."""
+        jxa = _JXA_COMMON + r'''
+function run(argv) {
+    var appName = argv[0];
+    var app = findRunningApp(appName);
+    if (!app) return JSON.stringify([]);
+    var pid = getAppPid(app);
+    var active = isAppActive(app);
+    var root = $.AXUIElementCreateApplication(pid);
+
+    var byTitle = {};
+    var order = [];
+    function add(title, minimized, isFront) {
+        var t = String(title || "").trim();
+        if (!t) return;
+        if (!byTitle[t]) {
+            byTitle[t] = {title: t, minimized: Boolean(minimized), is_front: Boolean(isFront)};
+            order.push(t);
+        } else {
+            if (minimized) byTitle[t].minimized = true;
+            if (isFront) byTitle[t].is_front = true;
+        }
+    }
+
+    // 1. AXWindows (current Space windows, includes minimized when on current Space)
+    var wins = getArr(root, "AXWindows");
+    if (wins) {
+        for (var i = 0; i < wins.count; i++) {
+            var w = wins.objectAtIndex(i);
+            if (!isStandardWindow(w)) continue;
+            var wt = getStr(w, "AXTitle");
+            var min = getBool(w, "AXMinimized") === true;
+            var main = getBool(w, "AXMain") === true;
+            add(wt, min, active && main);
+        }
+    }
+
+    // 2. AXMainWindow / AXFocusedWindow (available even when AXWindows is empty!)
+    var mainWin = getEl(root, "AXMainWindow");
+    if (mainWin && isStandardWindow(mainWin)) {
+        add(getStr(mainWin, "AXTitle"), getBool(mainWin, "AXMinimized") === true, active);
+    }
+    var focWin = getEl(root, "AXFocusedWindow");
+    if (focWin && isStandardWindow(focWin)) {
+        add(getStr(focWin, "AXTitle"), getBool(focWin, "AXMinimized") === true, active);
+    }
+
+    // 3. Menu bar Window menu items (lists ALL windows across ALL Spaces and Dock-minimized!)
+    var menuItems = findWindowMenuItems(root);
+    for (var m = 0; m < menuItems.length; m++) {
+        var mi = menuItems[m];
+        var isMin = mi.mark === "♦" || mi.mark === "◆" || mi.mark === "◊";
+        var isCheck = mi.mark === "✓" || mi.mark === "•";
+        add(mi.title, isMin, active && isCheck);
+    }
+
+    // 4. CGWindowList (fallback for any window not in AX/Window menu)
+    var cgWins = listCGWindows(pid);
+    for (var c = 0; c < cgWins.length; c++) {
+        add(cgWins[c].title, false, false);
+    }
+
+    var out = [];
+    for (var k = 0; k < order.length; k++) {
+        out.push(byTitle[order[k]]);
+    }
+    return JSON.stringify(out);
+}
+'''
+        rc, out, err = self._run_osascript(jxa, [self.cfg.app_name], lang="JavaScript", timeout=10)
+        raw_items: list[dict[str, Any]] = []
+        list_ok = False
+        if rc == 0 and out:
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, list):
+                    raw_items = parsed
+                    list_ok = True
+                else:
+                    log.warning("list_windows JXA returned non-list JSON: %s", type(parsed).__name__)
+            except Exception as exc:
+                log.warning("list_windows JXA JSON parse failed: %s", exc)
+        else:
+            log.warning("list_windows JXA failed (rc=%s): %s", rc, err)
+
+        # Fallback to System Events if JXA failed OR returned invalid JSON
+        if not list_ok:
+            script = r'''
+on run argv
+    set appName to item 1 of argv
+    set sep to ASCII character 30
+    tell application "System Events"
+        if not (exists process appName) then
+            return "[]"
+        end if
+        tell process appName
+            set winNames to name of every window
+            set out to ""
+            repeat with wName in winNames
+                if out is not "" then set out to out & sep
+                set out to out & (wName as text)
+            end repeat
+            return out
+        end tell
+    end tell
+end run
+'''
+            rc2, out2, err2 = self._run_osascript(script, [self.cfg.app_name], strip=False)
+            if rc2 == 0:
+                cleaned = out2[:-1] if out2.endswith("\n") else out2
+                if cleaned == "[]" or cleaned == "":
+                    list_ok = True
+                else:
+                    list_ok = True
+                    for raw_title in cleaned.split("\x1e"):
+                        title = raw_title.strip()
+                        if title:
+                            raw_items.append({"title": title, "minimized": False, "is_front": False})
+            else:
+                log.warning("list_windows fallback failed (rc=%s): %s", rc2, err2)
+
+        self.last_list_ok = list_ok
+        project_map = self._known_project_map()
+        windows: list[IDEWindow] = []
+        for item in raw_items:
+            title = str(item.get("title") or "").strip()
+            if not title or _is_system_dialog_title(title):
+                continue
+            proj_name, proj_path = _resolve_project_from_title(
+                title, self.cfg.app_name, project_map
+            )
+            windows.append(
+                IDEWindow(
+                    index=len(windows) + 1,
+                    title=title,
+                    project_name=proj_name,
+                    project_path=proj_path,
+                    is_front=bool(item.get("is_front")),
+                    is_minimized=bool(item.get("minimized")),
+                )
+            )
+        return windows, list_ok
+
+    def list_windows_sync(self) -> list[IDEWindow]:
+        windows, _ = self.list_windows_checked_sync()
+        return windows
+
+    async def list_windows_checked(self) -> tuple[list[IDEWindow], bool]:
+        return await asyncio.to_thread(self.list_windows_checked_sync)
+
+    async def list_windows(self) -> list[IDEWindow]:
+        windows, _ = await self.list_windows_checked()
+        return windows
+
+    def resolve_target_window(
+        self,
+        windows: list[IDEWindow],
+        target_title: str | None,
+        target_index: int | None,
+    ) -> IDEWindow | None:
+        if not windows:
+            return None
+        want_title = (target_title or "").strip()
+        if want_title:
+            # 1. Exact match on both index and title
+            if target_index:
+                for w in windows:
+                    if w.index == target_index and w.title == want_title:
+                        return w
+            # 2. Exact title match
+            for w in windows:
+                if w.title == want_title:
+                    return w
+            # 3. Case-insensitive exact title match
+            want_cf = want_title.casefold()
+            for w in windows:
+                if w.title.casefold() == want_cf:
+                    return w
+            # 4. Normalized project match (allows tab switches inside the SAME project)
+            proj_map: dict[str, str] = {}
+            proj_collisions: set[str] = set()
+            for w in windows:
+                if w.project_name and w.project_path:
+                    k = w.project_name.lower()
+                    if k in proj_collisions:
+                        continue
+                    prev = proj_map.get(k)
+                    if prev is not None and prev != w.project_path:
+                        proj_map.pop(k, None)
+                        proj_collisions.add(k)
+                    else:
+                        proj_map[k] = w.project_path
+            target_proj_name, target_proj_path = _resolve_project_from_title(
+                want_title, self.cfg.app_name, proj_map
+            )
+            if not target_proj_name:
+                # Handle dot-folder names present on open windows even when project_path is unknown
+                known_names = {w.project_name.lower() for w in windows if w.project_name}
+                for part in _split_title_parts(want_title, self.cfg.app_name):
+                    if part.lower() in known_names:
+                        target_proj_name = part
+                        break
+            else:
+                known_names = {w.project_name.lower() for w in windows if w.project_name}
+                if target_proj_name.lower() not in known_names:
+                    for part in _split_title_parts(want_title, self.cfg.app_name):
+                        if part.lower() in known_names and not _looks_like_filename(part):
+                            target_proj_name = part
+                            break
+                        if part.lower() in known_names:
+                            # Exact match on a dot-folder project name (e.g. "next.js — page.tsx")
+                            target_proj_name = part
+                            break
+
+            candidates: list[IDEWindow] = []
+            if target_proj_path:
+                norm_target = str(_safe_resolve_path(target_proj_path) or target_proj_path)
+                for w in windows:
+                    if w.project_path:
+                        norm_w = str(_safe_resolve_path(w.project_path) or w.project_path)
+                        if norm_w == norm_target:
+                            candidates.append(w)
+            elif target_proj_name:
+                t_low = target_proj_name.lower()
+                for w in windows:
+                    if w.project_name and w.project_name.lower() == t_low:
+                        candidates.append(w)
+
+            if candidates:
+                if target_index:
+                    for w in candidates:
+                        if w.index == target_index:
+                            return w
+                return candidates[0]
+
+            # Explicit target_title matched no window: never fall back blindly.
+            return None
+
+        if target_index:
+            for w in windows:
+                if w.index == target_index:
+                    return w
+        return windows[0]
+
+    def _focus_window_sync(
+        self, index: int | None = None, title: str | None = None, restore_focus: bool = True
+    ) -> tuple[bool, str]:
+        """Select a target IDE window even if it is backgrounded, minimized, or on another Space."""
+        windows = self.list_windows_sync()
+        if not windows:
+            return False, f"Приложение {self.cfg.app_name} не запущено или нет открытых окон."
+        target = self.resolve_target_window(windows, title, index)
+        if not target:
+            return False, "Не найдено подходящее окно Antigravity IDE."
+
+        jxa = _JXA_COMMON + r'''
+function run(argv) {
+    var appName = argv[0];
+    var wantTitle = argv[1] || "";
+    var restore = argv[2] === "1";
+
+    var app = findRunningApp(appName);
+    if (!app) return JSON.stringify({ok: false, error: "not_running"});
+    var pid = getAppPid(app);
+    var root = $.AXUIElementCreateApplication(pid);
+
+    var ctx = ensureTargetWindow(root, app, pid, wantTitle, true, true);
+    if (!ctx.info) {
+        return JSON.stringify({ok: false, error: "no_window"});
+    }
+    var winTitle = ctx.info.title || wantTitle;
+    if (restore && !ctx.wasActive) {
+        restoreFrontApp(ctx.prevApp, pid);
+    }
+    return JSON.stringify({ok: true, title: winTitle});
+}
+'''
+        rc, out, err = self._run_osascript(
+            jxa,
+            [self.cfg.app_name, target.title, "1" if restore_focus else "0"],
+            lang="JavaScript",
+            timeout=12,
+        )
+        if rc != 0 or not out:
+            return False, f"Ошибка переключения окна: {err or out}"
+        try:
+            res = json.loads(out)
+        except Exception:
+            return False, f"Ошибка переключения окна: {out[:160]}"
+        if not res.get("ok"):
+            code = res.get("error")
+            if code == "not_running":
+                return False, f"{self.cfg.app_name} не запущен."
+            if code == "no_window":
+                return False, "Выбранное окно больше не существует или недоступно."
+            return False, f"Ошибка переключения окна: {code}"
+        return True, str(res.get("title") or target.title)
+
+    async def focus_window(
+        self, index: int | None = None, title: str | None = None, restore_focus: bool = True
+    ) -> tuple[bool, str]:
+        async with self.gui_lock:
+            return await asyncio.to_thread(self._focus_window_sync, index, title, restore_focus)
+
+    def _new_window_sync(self) -> tuple[bool, str]:
+        if not self._is_ide_cli_executable():
+            return False, f"Не найден исполняемый CLI Antigravity IDE: {self.cfg.ide_cli}"
+        try:
+            subprocess.Popen(
+                [str(self.cfg.ide_cli), "-n"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True, "Открываю новое окно Antigravity IDE…"
+        except Exception as exc:
+            return False, f"Ошибка запуска нового окна: {exc}"
+
+    async def new_window(self) -> tuple[bool, str]:
+        ok, msg = await asyncio.to_thread(self._new_window_sync)
+        if ok:
+            await asyncio.sleep(1.5)
+        return ok, msg
+
+    def _open_folder_sync(self, folder: str, new_window: bool = True) -> tuple[bool, str]:
+        p = _safe_resolve_path(os.path.expanduser(folder))
+        if p is None:
+            return False, f"Некорректный путь: {folder}"
+        if not p.exists():
+            return False, f"Папка не найдена: {p}"
+        if not p.is_dir():
+            return False, f"Это не папка: {p}"
+        if not self._is_path_allowed(p):
+            return False, f"Доступ запрещён: папка {p} вне разрешённых директорий."
+        if not self._is_ide_cli_executable():
+            return False, f"Не найден исполняемый CLI Antigravity IDE: {self.cfg.ide_cli}"
+
+        flag = "-n" if new_window else "-r"
+        try:
+            subprocess.Popen(
+                [str(self.cfg.ide_cli), flag, str(p)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            mode = "в новом окне" if new_window else "в текущем окне"
+            return True, f"Открываю {p.name} ({p}) {mode}…"
+        except Exception as exc:
+            return False, f"Ошибка открытия папки: {exc}"
+
+    async def open_folder(self, folder: str, new_window: bool = True) -> tuple[bool, str]:
+        ok, msg = await asyncio.to_thread(self._open_folder_sync, folder, new_window)
+        if ok:
+            await asyncio.sleep(1.8)
+        return ok, msg
+
+    def list_recent_projects(self, limit: int = 20) -> list[Path]:
+        seen: set[str] = set()
+        results: list[Path] = []
+
+        def add(path_str: str | None) -> None:
+            if not path_str:
+                return
+            resolved = _safe_resolve_path(path_str)
+            if resolved is None or not resolved.is_dir():
+                return
+            key = str(resolved)
+            if key not in seen:
+                seen.add(key)
+                results.append(resolved)
+
+        storage = self._load_storage()
+        for win in storage.get("windowsState", {}).get("openedWindows", []):
+            add(_file_uri_to_path(win.get("folder")))
+        for item in storage.get("backupWorkspaces", {}).get("folders", []):
+            add(_file_uri_to_path(item.get("folderUri")))
+        for uri in storage.get("profileAssociations", {}).get("workspaces", {}).keys():
+            add(_file_uri_to_path(uri))
+        for root in self.cfg.projects_roots:
+            if not root.is_dir():
+                continue
+            try:
+                children = sorted(
+                    (c for c in root.iterdir() if c.is_dir() and not c.name.startswith(".")),
+                    key=lambda x: x.stat().st_mtime,
+                    reverse=True,
+                )
+                for c in children:
+                    add(str(c))
+            except OSError:
+                pass
+        return results[:limit]
+
+    async def list_recent_projects_async(self, limit: int = 20) -> list[Path]:
+        return await asyncio.to_thread(self.list_recent_projects, limit)
+
+    def _fallback_browser_dir(self) -> Path:
+        unrestricted = bool(getattr(self.cfg, "allow_unrestricted_fs", False))
+        default_dir = _safe_resolve_path(self.cfg.browser_default_dir)
+        if default_dir is not None and default_dir.is_dir() and (unrestricted or self._is_path_allowed(default_dir)):
+            return default_dir
+        for root in self._allowed_fs_roots():
+            if root.is_dir():
+                return root
+        if unrestricted:
+            return _safe_resolve_path(Path.home()) or Path.home()
+        return default_dir or self.cfg.browser_default_dir
+
+    def browse_dir(self, directory: Path, limit: int = 24) -> tuple[Path, list[Path]]:
+        unrestricted = bool(getattr(self.cfg, "allow_unrestricted_fs", False))
+        d = _safe_resolve_path(directory)
+        if d is None or not d.exists() or not d.is_dir() or not self._is_path_allowed(d):
+            d = self._fallback_browser_dir()
+        if not d.exists() or not d.is_dir():
+            return d, []
+        dirs: list[Path] = []
+        try:
+            for c in sorted(d.iterdir(), key=lambda x: x.name.lower()):
+                if not c.is_dir():
+                    continue
+                if not unrestricted and c.name.startswith("."):
+                    continue
+                if not unrestricted and not self._is_path_allowed(c):
+                    continue
+                dirs.append(c)
+        except OSError:
+            dirs = []
+        return d, dirs[:limit]
+
+    async def browse_dir_async(self, directory: Path, limit: int = 24) -> tuple[Path, list[Path]]:
+        return await asyncio.to_thread(self.browse_dir, directory, limit)
+
+    def _get_clipboard_snapshot(self) -> tuple[str | None, int | None]:
+        """Return (plain_text_or_None, change_count) from NSPasteboard via JSON.
+
+        Skips restoring non-text/rich pasteboards (RTF, HTML, PDF, images, file URLs, etc.).
+        """
+        jxa = r'''
+ObjC.import("AppKit");
+var pb = $.NSPasteboard.generalPasteboard;
+var cc = Number(pb.changeCount);
+var types = pb.types;
+if (!types || types.count === 0) {
+    return JSON.stringify({restorable: false, text: null, changeCount: cc});
+}
+var hasText = false;
+var hasRichOrBinary = false;
+for (var i = 0; i < types.count; i++) {
+    var t = ObjC.unwrap(types.objectAtIndex(i));
+    t = t ? String(t) : "";
+    if (t === "public.utf8-plain-text" || t === "NSStringPboardType") {
+        hasText = true;
+    }
+    if (/(rtf|html|pdf|png|tiff|jpeg|jpg|gif|webp|image|file-url|filenames|webarchive|web-custom-data)/i.test(t)) {
+        hasRichOrBinary = true;
+    }
+}
+if (!hasText || hasRichOrBinary) {
+    return JSON.stringify({restorable: false, text: null, changeCount: cc});
+}
+var s = pb.stringForType($.NSPasteboardTypeString);
+if (!s || s.isNil()) {
+    return JSON.stringify({restorable: false, text: null, changeCount: cc});
+}
+var text = ObjC.unwrap(s);
+if (typeof text !== "string") {
+    return JSON.stringify({restorable: false, text: null, changeCount: cc});
+}
+return JSON.stringify({restorable: true, text: text, changeCount: cc});
+'''
+        rc, out, err = self._run_osascript(jxa, lang="JavaScript", timeout=3, strip=False)
+        if rc != 0 or not out:
+            log.debug("get_clipboard_snapshot failed (rc=%s): %s", rc, err)
+            return None, None
+        try:
+            data = json.loads(out)
+        except Exception as exc:
+            log.debug("get_clipboard_snapshot JSON parse failed: %s", exc)
+            return None, None
+        cc = data.get("changeCount")
+        cc_int = int(cc) if isinstance(cc, (int, float)) else None
+        if data.get("restorable") and isinstance(data.get("text"), str):
+            return data["text"], cc_int
+        return None, cc_int
+
+    def _get_clipboard_text(self) -> str | None:
+        text, _ = self._get_clipboard_snapshot()
+        return text
+
+    def _get_clipboard_change_count(self) -> int | None:
+        jxa = r'''
+ObjC.import("AppKit");
+return JSON.stringify({changeCount: Number($.NSPasteboard.generalPasteboard.changeCount)});
+'''
+        rc, out, _ = self._run_osascript(jxa, lang="JavaScript", timeout=3)
+        if rc != 0 or not out:
+            return None
+        try:
+            val = json.loads(out).get("changeCount")
+            return int(val) if isinstance(val, (int, float)) else None
+        except Exception:
+            return None
+
+    def _restore_clipboard_if_unchanged(self, prev_clip: str, expected_change_count: int | None) -> bool:
+        if expected_change_count is None:
+            log.debug("Skipping clipboard restore: missing expected changeCount")
+            return False
+        jxa = r'''
+ObjC.import("AppKit");
+function run(argv) {
+    var text = argv[0];
+    var expected = Number(argv[1]);
+    var pb = $.NSPasteboard.generalPasteboard;
+    var cur = Number(pb.changeCount);
+    if (cur !== expected) return JSON.stringify({status: "changed", current: cur});
+    pb.clearContents;
+    var ok = pb.setStringForType($(text), $.NSPasteboardTypeString);
+    return JSON.stringify({status: ok ? "ok" : "fail"});
+}
+'''
+        rc, out, err = self._run_osascript(
+            jxa, [prev_clip, str(expected_change_count)], lang="JavaScript", timeout=4
+        )
+        if rc != 0 or not out:
+            log.debug("restore_clipboard_if_unchanged failed (rc=%s): %s", rc, err)
+            return False
+        try:
+            res = json.loads(out)
+        except Exception:
+            return False
+        if res.get("status") == "changed":
+            log.debug(
+                "Skipping clipboard restore: changeCount changed (%s -> %s)",
+                expected_change_count,
+                res.get("current"),
+            )
+            return False
+        return res.get("status") == "ok"
+
+    def _set_clipboard_text(self, text: str) -> bool:
+        try:
+            proc = subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=4)
+            return proc.returncode == 0
+        except Exception as exc:
+            log.warning("pbcopy failed: %s", exc)
+            return False
+
+    def _set_clipboard_file_sync(self, file_path: Path) -> bool:
+        """Put a file (and image representation for images) on macOS NSPasteboard via JXA."""
+        if not file_path.exists() or not file_path.is_file():
+            log.warning("set_clipboard_file: file does not exist: %s", file_path)
+            return False
+        as_image = "1" if is_image_path(file_path) else "0"
+        jxa = r'''
+ObjC.import("AppKit");
+ObjC.import("Foundation");
+
+function run(argv) {
+    var filePath = argv[0];
+    var asImage = argv[1] === "1";
+    var pb = $.NSPasteboard.generalPasteboard;
+    pb.clearContents;
+
+    var url = $.NSURL.fileURLWithPath(filePath);
+    var ok = false;
+
+    if (asImage) {
+        var img = $.NSImage.alloc.initWithContentsOfFile(filePath);
+        if (img && !img.isNil()) {
+            var arr = $.NSMutableArray.alloc.init;
+            arr.addObject(img);
+            arr.addObject(url);
+            ok = pb.writeObjects(arr);
+        }
+    }
+    if (!ok) {
+        var single = $.NSArray.arrayWithObject(url);
+        ok = pb.writeObjects(single);
+    }
+    return ok ? "OK" : "FAIL";
+}
+'''
+        rc, out, err = self._run_osascript(jxa, [str(file_path), as_image], lang="JavaScript", timeout=10)
+        if rc != 0 or out != "OK":
+            log.warning("set_clipboard_file failed (rc=%s, out=%s, err=%s)", rc, out, err)
+            return False
+        return True
+
+    def _run_paste_submit_jxa(
+        self,
+        target_title: str,
+        focus_shortcut: str | None,
+        do_paste: bool,
+        submit: bool,
+        submit_key: str | None,
+        verify_text_change: bool,
+    ) -> tuple[bool, str]:
+        """Background-safe paste/submit directly into the target IDE window via AX + CGEventPostToPid.
+
+        Never sends blind Cmd+V or Return/Ctrl+Return when the prompt textarea is missing or unfocused.
+        """
+        shortcut = (focus_shortcut or "").strip().lower()
+        submit_flags = self._submit_flags_mask(submit_key)
+
+        jxa = _JXA_COMMON + r'''
+function run(argv) {
+    var appName = argv[0];
+    var wantTitle = argv[1] || "";
+    var shortcut = argv[2] || "";
+    var doPaste = argv[3] === "1";
+    var doSubmit = argv[4] === "1";
+    var submitFlags = Number(argv[5] || "0");
+    var verifyChange = argv[6] === "1";
+
+    var app = findRunningApp(appName);
+    if (!app) return JSON.stringify({ok: false, error: "NOT_RUNNING"});
+    var pid = getAppPid(app);
+    var root = $.AXUIElementCreateApplication(pid);
+    var axManual = enableManualAccessibility(root);
+
+    var ctx = ensureTargetWindow(root, app, pid, wantTitle, true, false);
+    if (!ctx.info) {
+        return JSON.stringify({ok: false, error: "WINDOW_NOT_FOUND", ax_manual_err: axManual.err});
+    }
+    var win = ctx.info.win;
+    var winTitle = ctx.info.title || wantTitle;
+
+    var ensureKey = function() {
+        var ctx2 = ensureTargetWindow(root, app, pid, winTitle, true, true);
+        if (ctx2.info) {
+            win = ctx2.info.win;
+            ctx.info = ctx2.info;
+        }
+        delay(0.12);
+    };
+
+    var finish = function(payload) {
+        payload.ax_manual_err = axManual.err;
+        if (!ctx.wasActive) {
+            delay(0.08);
+            restoreFrontApp(ctx.prevApp, pid);
+        }
+        return JSON.stringify(payload);
+    };
+
+    if (ctx.info.winCount > 1 && !ctx.info.isMain) {
+        ensureKey();
+    }
+
+    var pair = findPromptAndSend(win);
+    if (!pair.ta && (shortcut === "cmd+l" || shortcut === "cmd+shift+l")) {
+        ensureKey();
+        var lFlags = (shortcut === "cmd+shift+l")
+            ? ($.kCGEventFlagMaskCommand | $.kCGEventFlagMaskShift)
+            : $.kCGEventFlagMaskCommand;
+        sendKeyToPid(pid, 37, lFlags);
+        delay(0.35);
+        pair = findPromptAndSend(win);
+    }
+
+    if (!pair.ta) {
+        return finish({ok: false, error: "PROMPT_NOT_FOUND", walk: pair.walk});
+    }
+
+    var focusTextarea = function() {
+        if (!pair.ta) return false;
+        try { $.AXUIElementSetAttributeValue(pair.ta, $("AXFocused"), $(true)); } catch (e) {}
+        delay(0.12);
+        var cur = getEl(root, "AXFocusedUIElement");
+        if (isSameElement(cur, pair.ta)) {
+            return true;
+        }
+        try { $.AXUIElementPerformAction(pair.ta, $("AXPress")); } catch (e) {}
+        delay(0.1);
+        try { $.AXUIElementSetAttributeValue(pair.ta, $("AXFocused"), $(true)); } catch (e) {}
+        delay(0.1);
+        cur = getEl(root, "AXFocusedUIElement");
+        return isSameElement(cur, pair.ta);
+    };
+
+    if (doPaste) {
+        var beforeVal = getStr(pair.ta, "AXValue");
+        var wasSendReady = Boolean(pair.sendBtn && getBool(pair.sendBtn, "AXEnabled") === true);
+        var focused = focusTextarea();
+
+        if (!focused) {
+            ensureKey();
+            pair = findPromptAndSend(win);
+            if (!pair.ta) {
+                return finish({ok: false, error: "PROMPT_NOT_FOUND", walk: pair.walk});
+            }
+            focused = focusTextarea();
+        }
+        if (!focused) {
+            return finish({ok: false, error: "PROMPT_FOCUS_FAILED", walk: pair.walk});
+        }
+
+        // Attempt 1: Cmd+V directly to target PID (works in background without raising app)
+        if (!sendKeyToPid(pid, 9, $.kCGEventFlagMaskCommand)) {
+            return finish({ok: false, error: "KEY_EVENT_FAILED", walk: pair.walk});
+        }
+        delay(0.35);
+
+        if (verifyChange) {
+            var afterVal = getStr(pair.ta, "AXValue");
+            var sendReadyNow = Boolean(pair.sendBtn && getBool(pair.sendBtn, "AXEnabled") === true);
+            var changed = (afterVal !== beforeVal) || (!wasSendReady && sendReadyNow);
+            if (!changed) {
+                // Attempt 2: make window key inside IDE and trigger Edit -> Paste menu item
+                ensureKey();
+                pair = findPromptAndSend(win);
+                if (!pair.ta) {
+                    return finish({ok: false, error: "PROMPT_NOT_FOUND", walk: pair.walk});
+                }
+                if (!focusTextarea()) {
+                    return finish({ok: false, error: "PROMPT_FOCUS_FAILED", walk: pair.walk});
+                }
+                var beforeVal2 = getStr(pair.ta, "AXValue");
+                var pastedViaMenu = pressEditPasteMenu(root);
+                if (!pastedViaMenu) {
+                    if (!sendKeyToPid(pid, 9, $.kCGEventFlagMaskCommand)) {
+                        return finish({ok: false, error: "KEY_EVENT_FAILED", walk: pair.walk});
+                    }
+                }
+                delay(0.35);
+                var afterVal2 = getStr(pair.ta, "AXValue");
+                if (afterVal2 === beforeVal2) {
+                    return finish({ok: false, error: "PASTE_NOT_VERIFIED", walk: pair.walk});
+                }
+            }
+        }
+    }
+
+    var submittedBy = "none";
+    if (doSubmit) {
+        // Prefer pressing the paired "Send message" button directly via AXPress (background-safe)
+        var btnReady = false;
+        for (var t = 0; t < 4; t++) {
+            pair = findPromptAndSend(win);
+            if (pair.sendBtn && getBool(pair.sendBtn, "AXEnabled") === true) {
+                if ($.AXUIElementPerformAction(pair.sendBtn, $("AXPress")) === 0) {
+                    submittedBy = "ax_send";
+                    btnReady = true;
+                    break;
+                }
+            }
+            delay(0.12);
+        }
+        if (!btnReady) {
+            if (ctx.info.winCount > 1 && !ctx.info.isMain) {
+                ensureKey();
+                pair = findPromptAndSend(win);
+            }
+            if (!pair.ta || !focusTextarea()) {
+                return finish({ok: false, error: "SUBMIT_FOCUS_FAILED", walk: pair.walk});
+            }
+            if (!sendKeyToPid(pid, 36, submitFlags)) {
+                return finish({ok: false, error: "KEY_EVENT_FAILED", walk: pair.walk});
+            }
+            submittedBy = "pid_key";
+        }
+    }
+
+    return finish({ok: true, title: winTitle, submitted: submittedBy, walk: pair.walk});
+}
+'''
+        rc, out, err = self._run_osascript(
+            jxa,
+            [
+                self.cfg.app_name,
+                target_title,
+                shortcut,
+                "1" if do_paste else "0",
+                "1" if submit else "0",
+                str(submit_flags),
+                "1" if verify_text_change else "0",
+            ],
+            lang="JavaScript",
+            timeout=18,
+        )
+        if rc != 0 or not out:
+            return False, err or out or "osascript error"
+        try:
+            res = json.loads(out)
+        except Exception:
+            return False, out[:180]
+        if res.get("ax_manual_err"):
+            log.debug("AXManualAccessibility returned err=%s", res.get("ax_manual_err"))
+        self._log_walk_truncation("paste_submit", res.get("walk"))
+        if not res.get("ok"):
+            code = res.get("error")
+            error_map = {
+                "NOT_RUNNING": f"{self.cfg.app_name} не запущен.",
+                "WINDOW_NOT_FOUND": "Выбранное окно больше не существует или недоступно.",
+                "PROMPT_NOT_FOUND": "Поле ввода чата не найдено в выбранном окне.",
+                "PROMPT_FOCUS_FAILED": "Не удалось сфокусировать поле ввода чата.",
+                "PASTE_NOT_VERIFIED": "Не удалось подтвердить вставку текста в поле ввода.",
+                "SUBMIT_FOCUS_FAILED": "Не удалось сфокусировать поле ввода для отправки.",
+                "KEY_EVENT_FAILED": "Не удалось создать событие клавиатуры macOS.",
+            }
+            return False, error_map.get(code, str(code or "Ошибка вставки"))
+        return True, str(res.get("title") or target_title)
+
+    def _resolve_target_for_action(
+        self, target_title: str | None, target_index: int | None
+    ) -> tuple[IDEWindow | None, str | None]:
+        windows = self.list_windows_sync()
+        if not windows:
+            return None, f"Приложение {self.cfg.app_name} не запущено или нет открытых окон."
+        target = self.resolve_target_window(windows, target_title, target_index)
+        if not target:
+            return None, "Не найдено подходящее окно Antigravity IDE."
+        return target, None
+
+    def _paste_text_sync(
+        self,
+        text: str,
+        target_title: str | None,
+        target_index: int | None,
+        submit: bool,
+        focus_shortcut: str | None,
+        submit_key: str | None = None,
+    ) -> tuple[bool, str]:
+        target, err = self._resolve_target_for_action(target_title, target_index)
+        if err or not target:
+            return False, err or "Окно не найдено."
+
+        prev_clip = self._get_clipboard_text() if self.cfg.restore_clipboard else None
+        did_modify_clip = False
+        expected_cc: int | None = None
+        try:
+            if not self._set_clipboard_text(text):
+                return False, "Не удалось скопировать текст в буфер обмена."
+            did_modify_clip = True
+            expected_cc = self._get_clipboard_change_count()
+
+            ok, info = self._run_paste_submit_jxa(
+                target_title=target.title,
+                focus_shortcut=focus_shortcut,
+                do_paste=True,
+                submit=submit,
+                submit_key=submit_key,
+                verify_text_change=True,
+            )
+            if not ok:
+                return False, f"Ошибка вставки в {self.cfg.app_name}: {info}"
+            return True, info
+        finally:
+            if did_modify_clip and prev_clip is not None:
+                # Give Electron time to finish reading the clipboard before restoring
+                time.sleep(0.25)
+                self._restore_clipboard_if_unchanged(prev_clip, expected_cc)
+
+    async def paste_text_to_prompt(
+        self,
+        text: str,
+        target_title: str | None = None,
+        target_index: int | None = None,
+        submit: bool = True,
+        focus_shortcut: str | None = None,
+        submit_key: str | None = None,
+    ) -> tuple[bool, str]:
+        async with self.gui_lock:
+            return await asyncio.to_thread(
+                self._paste_text_sync,
+                text,
+                target_title,
+                target_index,
+                submit,
+                focus_shortcut if focus_shortcut is not None else self.cfg.focus_chat_shortcut,
+                submit_key,
+            )
+
+    def _paste_file_sync(
+        self,
+        file_path: Path,
+        caption: str,
+        target_title: str | None,
+        target_index: int | None,
+        submit: bool,
+        focus_shortcut: str | None,
+        submit_key: str | None = None,
+    ) -> tuple[bool, str]:
+        target, err = self._resolve_target_for_action(target_title, target_index)
+        if err or not target:
+            return False, err or "Окно не найдено."
+
+        prev_clip = self._get_clipboard_text() if self.cfg.restore_clipboard else None
+        did_modify_clip = False
+        expected_cc: int | None = None
+        try:
+            file_ok = self._set_clipboard_file_sync(file_path)
+            win_info = target.title
+
+            if file_ok:
+                did_modify_clip = True
+                expected_cc = self._get_clipboard_change_count()
+                ok, info = self._run_paste_submit_jxa(
+                    target_title=target.title,
+                    focus_shortcut=focus_shortcut,
+                    do_paste=True,
+                    submit=False,
+                    submit_key=submit_key,
+                    verify_text_change=False,
+                )
+                if ok:
+                    win_info = info
+                else:
+                    file_ok = False
+                    log.warning("File paste failed, falling back to path text: %s", info)
+
+            if not file_ok:
+                # Fallback: insert the saved absolute file path so Antigravity can read it
+                fallback_text = f"Файл вложения: {file_path}"
+                if caption:
+                    fallback_text += f"\n{caption}"
+                if not self._set_clipboard_text(fallback_text):
+                    return False, "Не удалось скопировать путь к файлу в буфер обмена."
+                did_modify_clip = True
+                expected_cc = self._get_clipboard_change_count()
+                ok, info = self._run_paste_submit_jxa(
+                    target_title=target.title,
+                    focus_shortcut=focus_shortcut,
+                    do_paste=True,
+                    submit=submit,
+                    submit_key=submit_key,
+                    verify_text_change=True,
+                )
+                if not ok:
+                    return False, f"Ошибка вставки файла/пути: {info}"
+                return True, f"{info} (вставлен путь к файлу)"
+
+            # If file pasted directly, now optionally paste caption text and submit
+            if caption:
+                time.sleep(0.35)
+                if not self._set_clipboard_text(caption):
+                    return False, "Файл вставлен, но не удалось скопировать подпись в буфер обмена."
+                did_modify_clip = True
+                expected_cc = self._get_clipboard_change_count()
+                ok, info = self._run_paste_submit_jxa(
+                    target_title=target.title,
+                    focus_shortcut="none",
+                    do_paste=True,
+                    submit=submit,
+                    submit_key=submit_key,
+                    verify_text_change=True,
+                )
+                if not ok:
+                    return False, f"Файл вставлен, но ошибка вставки подписи: {info}"
+                win_info = info
+            elif submit:
+                time.sleep(0.35)
+                ok, info = self._run_paste_submit_jxa(
+                    target_title=target.title,
+                    focus_shortcut="none",
+                    do_paste=False,
+                    submit=True,
+                    submit_key=submit_key,
+                    verify_text_change=False,
+                )
+                if not ok:
+                    return False, f"Файл вставлен, но ошибка отправки: {info}"
+                win_info = info
+
+            return True, win_info
+        finally:
+            if did_modify_clip and prev_clip is not None:
+                time.sleep(0.25)
+                self._restore_clipboard_if_unchanged(prev_clip, expected_cc)
+
+    async def paste_file_to_prompt(
+        self,
+        file_path: Path,
+        caption: str = "",
+        target_title: str | None = None,
+        target_index: int | None = None,
+        submit: bool = True,
+        focus_shortcut: str | None = None,
+        submit_key: str | None = None,
+    ) -> tuple[bool, str]:
+        async with self.gui_lock:
+            return await asyncio.to_thread(
+                self._paste_file_sync,
+                file_path,
+                caption,
+                target_title,
+                target_index,
+                submit,
+                focus_shortcut if focus_shortcut is not None else self.cfg.focus_chat_shortcut,
+                submit_key,
+            )
+
+    def _send_escape_sync(self, target_title: str | None, target_index: int | None) -> tuple[bool, str]:
+        target, err = self._resolve_target_for_action(target_title, target_index)
+        if err or not target:
+            return False, err or "Окно не найдено."
+
+        jxa = _JXA_COMMON + r'''
+function run(argv) {
+    var appName = argv[0];
+    var wantTitle = argv[1] || "";
+    var app = findRunningApp(appName);
+    if (!app) return JSON.stringify({ok: false, error: "NOT_RUNNING"});
+    var pid = getAppPid(app);
+    var root = $.AXUIElementCreateApplication(pid);
+    var ctx = ensureTargetWindow(root, app, pid, wantTitle, true, false);
+    if (!ctx.info) return JSON.stringify({ok: false, error: "WINDOW_NOT_FOUND"});
+    if (ctx.info.winCount > 1 && !ctx.info.isMain) {
+        ensureTargetWindow(root, app, pid, ctx.info.title || wantTitle, true, true);
+        delay(0.1);
+    }
+    var sent = sendKeyToPid(pid, 53, 0);
+    if (!ctx.wasActive) {
+        delay(0.05);
+        restoreFrontApp(ctx.prevApp, pid);
+    }
+    if (!sent) return JSON.stringify({ok: false, error: "KEY_EVENT_FAILED"});
+    return JSON.stringify({ok: true, title: ctx.info.title || wantTitle});
+}
+'''
+        rc, out, jerr = self._run_osascript(
+            jxa, [self.cfg.app_name, target.title], lang="JavaScript", timeout=10
+        )
+        if rc != 0 or not out:
+            return False, jerr or out or "osascript error"
+        try:
+            res = json.loads(out)
+        except Exception:
+            return False, out[:160]
+        if not res.get("ok"):
+            return False, str(res.get("error") or "Ошибка отправки Escape")
+        return True, str(res.get("title") or target.title)
+
+    async def send_escape(
+        self, target_title: str | None = None, target_index: int | None = None
+    ) -> tuple[bool, str]:
+        async with self.gui_lock:
+            return await asyncio.to_thread(self._send_escape_sync, target_title, target_index)
+
+    def _press_changes_button_sync(
+        self,
+        action: str,  # "accept" | "reject"
+        target_title: str | None,
+        target_index: int | None,
+    ) -> tuple[bool, str]:
+        """Find and press 'Accept all' or 'Reject all' strictly via AXPress on interactive roles."""
+        target, err = self._resolve_target_for_action(target_title, target_index)
+        if err or not target:
+            return False, err or "Окно не найдено."
+
+        label_regex = r"^accept\s+all$" if action == "accept" else r"^reject\s+all$"
+        display_btn = "Accept all" if action == "accept" else "Reject all"
+
+        jxa = _JXA_COMMON + r'''
+function isInteractiveChangesRole(el, role) {
+    if (role === "AXButton" || role === "AXLink" || role === "AXMenuItem") return true;
+    if (role === "AXGroup" && hasAction(el, "AXPress")) return true;
+    return false;
+}
+
+function run(argv) {
+    var appName = argv[0];
+    var pattern = new RegExp(argv[1], "i");
+    var wantTitle = argv[2] || "";
+
+    var app = findRunningApp(appName);
+    if (!app) return JSON.stringify({ok: false, error: "NOT_RUNNING"});
+    var pid = getAppPid(app);
+    var root = $.AXUIElementCreateApplication(pid);
+    var axManual = enableManualAccessibility(root);
+
+    var ctx = ensureTargetWindow(root, app, pid, wantTitle, true, false);
+    if (!ctx.info) {
+        return JSON.stringify({ok: false, error: "NO_WINDOWS", ax_manual_err: axManual.err});
+    }
+
+    var matches = [];
+    var stats = walkAX(ctx.info.win, {maxDepth: 80, maxNodes: 25000}, function(el) {
+        var role = getStr(el, "AXRole");
+        if (!isInteractiveChangesRole(el, role)) return true;
+        var title = getStr(el, "AXTitle").trim();
+        var desc = getStr(el, "AXDescription").trim();
+        var hit = (title && pattern.test(title)) || (desc && pattern.test(desc));
+        if (hit) {
+            matches.push({el: el, role: role, label: title || desc});
+        }
+        return true;
+    });
+
+    if (matches.length === 0) {
+        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+        return JSON.stringify({ok: false, error: "NOT_FOUND", ax_manual_err: axManual.err, walk: stats});
+    }
+
+    matches.sort(function(a, b) {
+        var rank = function(r) {
+            if (r === "AXButton") return 0;
+            if (r === "AXLink") return 1;
+            if (r === "AXMenuItem") return 2;
+            return 3;
+        };
+        return rank(a.role) - rank(b.role);
+    });
+
+    for (var m = 0; m < matches.length; m++) {
+        var cand = matches[m].el;
+        if ($.AXUIElementPerformAction(cand, $("AXPress")) === 0) {
+            if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+            return JSON.stringify({ok: true, via: "AXPress", role: matches[m].role, label: matches[m].label, ax_manual_err: axManual.err, walk: stats});
+        }
+        var par = getEl(cand, "AXParent");
+        if (par) {
+            var prole = getStr(par, "AXRole");
+            if (isInteractiveChangesRole(par, prole) && $.AXUIElementPerformAction(par, $("AXPress")) === 0) {
+                if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+                return JSON.stringify({ok: true, via: "AXPress_parent", role: prole, label: matches[m].label, ax_manual_err: axManual.err, walk: stats});
+            }
+        }
+    }
+
+    if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+    return JSON.stringify({ok: false, error: "PRESS_FAILED", matched: matches.length, ax_manual_err: axManual.err, walk: stats});
+}
+'''
+        rc, out, jerr = self._run_osascript(
+            jxa,
+            [self.cfg.app_name, label_regex, target.title],
+            lang="JavaScript",
+            timeout=15,
+        )
+        if rc != 0 or not out:
+            return False, f"Ошибка Accessibility: {jerr or out}"
+        try:
+            res = json.loads(out)
+        except Exception:
+            return False, f"Ошибка ответа Accessibility: {out[:160]}"
+        if res.get("ax_manual_err"):
+            log.debug("AXManualAccessibility returned err=%s", res.get("ax_manual_err"))
+        self._log_walk_truncation("press_changes_button", res.get("walk"))
+        if res.get("ok"):
+            return True, f"{display_btn} нажато в «{target.title}»"
+        code = res.get("error")
+        if code == "NOT_RUNNING":
+            return False, f"{self.cfg.app_name} не запущен."
+        if code == "NO_WINDOWS":
+            return False, "Не найдено открытых окон Antigravity IDE."
+        if code == "PRESS_FAILED":
+            return False, f"Кнопка «{display_btn}» найдена, но AXPress не сработал в окне «{target.title}»."
+        return False, f"Кнопка «{display_btn}» не найдена в окне «{target.title}»."
+
+    async def press_changes_button(
+        self,
+        action: str,
+        target_title: str | None = None,
+        target_index: int | None = None,
+    ) -> tuple[bool, str]:
+        async with self.gui_lock:
+            return await asyncio.to_thread(
+                self._press_changes_button_sync, action, target_title, target_index
+            )
+
+    def _read_chat_state_sync(self, target_title: str | None) -> dict[str, Any]:
+        """Read live Antigravity IDE chat state without stealing focus or switching Spaces."""
+        jxa = _JXA_COMMON + r'''
+function run(argv) {
+    var appName = argv[0];
+    var wantTitle = argv[1] || "";
+    var app = findRunningApp(appName);
+    if (!app) return JSON.stringify({ok: false, reason: "not_running"});
+    var pid = getAppPid(app);
+    var root = $.AXUIElementCreateApplication(pid);
+    var axManual = enableManualAccessibility(root);
+
+    var info = findAXWindowDirect(root, wantTitle);
+    if (!info) {
+        return JSON.stringify({ok: false, window_title: wantTitle, reason: "unavailable", ax_manual_err: axManual.err});
+    }
+    var targetWin = info.win;
+
+    var state = {
+        ok: true,
+        window_title: info.title || getStr(targetWin, "AXTitle"),
+        minimized: info.minimized,
+        conversation: "",
+        model: "",
+        permission_mode: "",
+        status_pulse: "",
+        has_accept_all: false,
+        is_running: false,
+        has_review: false,
+        has_undo: false,
+        has_fork: false,
+        ax_manual_err: axManual.err,
+    };
+    var stats = walkAX(targetWin, {maxDepth: 80, maxNodes: 20000}, function(el) {
+        var role = getStr(el, "AXRole");
+        if (role === "AXButton" || role === "AXPopUpButton" || role === "AXMenuButton" || role === "AXToggleButton") {
+            var lbl = (getStr(el, "AXTitle") || getStr(el, "AXDescription") || getStr(el, "AXValue")).replace(/\s+/g, " ").trim();
+            if (lbl) {
+                if (/^Conversation:\s*/i.test(lbl)) {
+                    state.conversation = lbl.replace(/^Conversation:\s*/i, "");
+                } else if (/^Select model,\s*current:\s*/i.test(lbl)) {
+                    state.model = lbl.replace(/^Select model,\s*current:\s*/i, "");
+                } else if (/^Agent permissions preset selector,\s*current:\s*/i.test(lbl)) {
+                    state.permission_mode = lbl.replace(/^Agent permissions preset selector,\s*current:\s*/i, "");
+                } else if (/^pulse AGY/i.test(lbl)) {
+                    state.status_pulse = lbl;
+                } else if (/^accept\s+all$/i.test(lbl)) {
+                    state.has_accept_all = true;
+                } else if (/^(stop|cancel)(\s+generation|\s+response|\s+streaming)?$/i.test(lbl)) {
+                    state.is_running = true;
+                } else if (/^Review$/i.test(lbl)) {
+                    state.has_review = true;
+                } else if (/^Undo to this point$/i.test(lbl)) {
+                    state.has_undo = true;
+                } else if (/^Fork Conversation$/i.test(lbl)) {
+                    state.has_fork = true;
+                }
+            }
+        }
+        return true;
+    });
+    state.walk = stats;
+    return JSON.stringify(state);
+}
+'''
+        rc, out, err = self._run_osascript(
+            jxa, [self.cfg.app_name, target_title or ""], lang="JavaScript", timeout=10
+        )
+        if rc != 0 or not out:
+            log.warning("read_chat_state failed (rc=%s, title=%r): %s", rc, target_title, err or out)
+            return {"ok": False, "reason": "osascript_error"}
+        try:
+            data = json.loads(out)
+        except Exception as exc:
+            log.warning("read_chat_state JSON parse failed (title=%r): %s", target_title, exc)
+            return {"ok": False, "reason": "bad_json"}
+        if data.get("ax_manual_err"):
+            log.debug("AXManualAccessibility returned err=%s", data.get("ax_manual_err"))
+        self._log_walk_truncation("read_chat_state", data.pop("walk", None))
+        data.pop("ax_manual_err", None)
+        return data
+
+    async def read_chat_state(self, target_title: str | None = None) -> dict[str, Any]:
+        return await asyncio.to_thread(self._read_chat_state_sync, target_title)
+
+    def read_workspace_last_conversations_sync(self) -> dict[str, str]:
+        """Map normalized project folder path -> latest lastConversationId from IDE workspaceStorage."""
+        ws_root = self.cfg.storage_json.parent.parent / "workspaceStorage"
+        if not ws_root.is_dir():
+            return {}
+        best: dict[str, tuple[float, str]] = {}
+        try:
+            entries = list(ws_root.iterdir())
+        except OSError as exc:
+            log.debug("Failed listing workspaceStorage %s: %s", ws_root, exc)
+            return {}
+        for ws in entries:
+            wj = ws / "workspace.json"
+            sdb = ws / "state.vscdb"
+            wal = ws / "state.vscdb-wal"
+            if not wj.is_file() or not sdb.is_file():
+                continue
+            try:
+                folder_uri = json.loads(wj.read_text(encoding="utf-8")).get("folder")
+                raw_path = _file_uri_to_path(folder_uri)
+                if not raw_path:
+                    continue
+                resolved = _safe_resolve_path(raw_path)
+                if resolved is None:
+                    continue
+                folder_path = str(resolved)  # preserves "/" cleanly
+                wal_mtime = wal.stat().st_mtime if wal.exists() else 0.0
+                mtime = max(sdb.stat().st_mtime, wal_mtime)
+            except Exception as exc:
+                log.debug("Skipping workspace entry %s: %s", ws, exc)
+                continue
+            try:
+                conn = sqlite3.connect(f"{sdb.as_uri()}?mode=ro", uri=True, timeout=1.5)
+                try:
+                    row = conn.execute(
+                        "SELECT value FROM ItemTable WHERE key='google.google-antigravity'"
+                    ).fetchone()
+                finally:
+                    conn.close()
+                if not row or not row[0]:
+                    continue
+                data = json.loads(row[0])
+                lcid = str(data.get("lastConversationId") or "").strip() if isinstance(data, dict) else ""
+            except Exception as exc:
+                log.debug("Failed reading state.vscdb %s: %s", sdb, exc)
+                continue
+            if not lcid:
+                continue
+            prev = best.get(folder_path)
+            if prev is None or mtime > prev[0]:
+                best[folder_path] = (mtime, lcid)
+        return {k: v[1] for k, v in best.items()}
+
+    async def read_workspace_last_conversations(self) -> dict[str, str]:
+        return await asyncio.to_thread(self.read_workspace_last_conversations_sync)
+
+    def _switch_to_conversation_sync(
+        self,
+        target_title: str | None,
+        target_index: int | None,
+        conv_title: str,
+    ) -> tuple[bool, str]:
+        """Ensure the requested conversation is open in the target IDE window by clicking its sidebar link."""
+        want_conv = " ".join((conv_title or "").split()).strip()
+        if not want_conv:
+            return False, "Не указано название чата."
+        target, err = self._resolve_target_for_action(target_title, target_index)
+        if err or not target:
+            return False, err or "Окно не найдено."
+
+        jxa = _JXA_COMMON + r'''
+function run(argv) {
+    var appName = argv[0];
+    var wantTitle = argv[1] || "";
+    var wantConv = argv[2] || "";
+    var wantLow = wantConv.toLowerCase();
+
+    var app = findRunningApp(appName);
+    if (!app) return JSON.stringify({ok: false, error: "NOT_RUNNING"});
+    var pid = getAppPid(app);
+    var root = $.AXUIElementCreateApplication(pid);
+    var axManual = enableManualAccessibility(root);
+
+    var ctx = ensureTargetWindow(root, app, pid, wantTitle, true, false);
+    if (!ctx.info) {
+        return JSON.stringify({ok: false, error: "NO_WINDOWS", ax_manual_err: axManual.err});
+    }
+    var win = ctx.info.win;
+
+    var curConv = "";
+    var links = [];
+    var stats = walkAX(win, {maxDepth: 80, maxNodes: 25000}, function(el) {
+        var role = getStr(el, "AXRole");
+        if (role === "AXButton" || role === "AXPopUpButton") {
+            var blbl = (getStr(el, "AXTitle") || getStr(el, "AXDescription") || getStr(el, "AXValue")).replace(/\s+/g, " ").trim();
+            if (/^Conversation:\s*/i.test(blbl)) {
+                curConv = blbl.replace(/^Conversation:\s*/i, "").trim();
+            }
+        } else if (role === "AXLink") {
+            var llbl = (getStr(el, "AXTitle") || getStr(el, "AXDescription") || getStr(el, "AXValue")).replace(/\s+/g, " ").trim();
+            if (llbl) links.push({el: el, label: llbl});
+        }
+        return true;
+    });
+
+    if (curConv && curConv.toLowerCase() === wantLow) {
+        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+        return JSON.stringify({ok: true, status: "already_active", title: curConv, ax_manual_err: axManual.err, walk: stats});
+    }
+
+    var match = null;
+    for (var i = 0; i < links.length; i++) {
+        if (links[i].label.toLowerCase() === wantLow) { match = links[i]; break; }
+    }
+    if (!match) {
+        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+        return JSON.stringify({ok: false, error: "CONV_NOT_FOUND", current: curConv, ax_manual_err: axManual.err, walk: stats});
+    }
+    if ($.AXUIElementPerformAction(match.el, $("AXPress")) !== 0) {
+        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+        return JSON.stringify({ok: false, error: "PRESS_FAILED", ax_manual_err: axManual.err, walk: stats});
+    }
+
+    var activeAfter = "";
+    for (var attempt = 0; attempt < 6; attempt++) {
+        delay(0.2);
+        activeAfter = readActiveConversation(win).conversation;
+        if (activeAfter && activeAfter.toLowerCase() === wantLow) {
+            if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+            return JSON.stringify({ok: true, status: "switched", title: activeAfter, ax_manual_err: axManual.err, walk: stats});
+        }
+    }
+
+    if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+    return JSON.stringify({ok: false, error: "SWITCH_NOT_VERIFIED", current: activeAfter, ax_manual_err: axManual.err, walk: stats});
+}
+'''
+        rc, out, jerr = self._run_osascript(
+            jxa, [self.cfg.app_name, target.title, want_conv], lang="JavaScript", timeout=14
+        )
+        if rc != 0 or not out:
+            return False, jerr or out or "osascript error"
+        try:
+            res = json.loads(out)
+        except Exception:
+            return False, out[:160]
+        if res.get("ax_manual_err"):
+            log.debug("AXManualAccessibility returned err=%s", res.get("ax_manual_err"))
+        self._log_walk_truncation("switch_to_conversation", res.get("walk"))
+        if not res.get("ok"):
+            code = res.get("error")
+            if code == "SWITCH_NOT_VERIFIED":
+                cur = res.get("current") or "неизвестно"
+                return False, f"Переключение чата не подтверждено (активен: {cur})"
+            return False, str(code or "Ошибка переключения чата")
+        return True, str(res.get("title") or want_conv)
+
+    async def switch_to_conversation(
+        self,
+        target_title: str | None,
+        target_index: int | None,
+        conv_title: str,
+    ) -> tuple[bool, str]:
+        async with self.gui_lock:
+            return await asyncio.to_thread(
+                self._switch_to_conversation_sync, target_title, target_index, conv_title
+            )
+
+    def _press_ide_button_sync(
+        self,
+        label_regex: str,
+        display_name: str,
+        target_title: str | None,
+        target_index: int | None,
+        pick_last: bool = False,
+    ) -> tuple[bool, str]:
+        target, err = self._resolve_target_for_action(target_title, target_index)
+        if err or not target:
+            return False, err or "Окно не найдено."
+
+        jxa = _JXA_COMMON + r'''
+function run(argv) {
+    var appName = argv[0];
+    var pattern = new RegExp(argv[1], "i");
+    var wantTitle = argv[2] || "";
+    var pickLast = argv[3] === "1";
+
+    var app = findRunningApp(appName);
+    if (!app) return JSON.stringify({ok: false, error: "NOT_RUNNING"});
+    var pid = getAppPid(app);
+    var root = $.AXUIElementCreateApplication(pid);
+    var axManual = enableManualAccessibility(root);
+
+    var ctx = ensureTargetWindow(root, app, pid, wantTitle, true, false);
+    if (!ctx.info) {
+        return JSON.stringify({ok: false, error: "NO_WINDOWS", ax_manual_err: axManual.err});
+    }
+
+    var matches = [];
+    var stats = walkAX(ctx.info.win, {maxDepth: 80, maxNodes: 25000}, function(el) {
+        var role = getStr(el, "AXRole");
+        if (role === "AXButton" || role === "AXPopUpButton" || role === "AXMenuButton" || role === "AXToggleButton") {
+            var lbl = (getStr(el, "AXTitle") || getStr(el, "AXDescription") || getStr(el, "AXValue")).replace(/\s+/g, " ").trim();
+            if (lbl && pattern.test(lbl)) {
+                matches.push({el: el, role: role, label: lbl});
+            }
+        }
+        return true;
+    });
+    if (matches.length === 0) {
+        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+        return JSON.stringify({ok: false, error: "NOT_FOUND", ax_manual_err: axManual.err, walk: stats});
+    }
+    var cand = pickLast ? matches[matches.length - 1] : matches[0];
+    var ok = false;
+    var via = "";
+    if ($.AXUIElementPerformAction(cand.el, $("AXPress")) === 0) {
+        ok = true;
+        via = "AXPress";
+    } else {
+        var par = getEl(cand.el, "AXParent");
+        if (par && $.AXUIElementPerformAction(par, $("AXPress")) === 0) {
+            ok = true;
+            via = "AXPress_parent";
+        }
+    }
+    if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+    if (ok) {
+        return JSON.stringify({ok: true, via: via, label: cand.label, ax_manual_err: axManual.err, walk: stats});
+    }
+    return JSON.stringify({ok: false, error: "PRESS_FAILED", ax_manual_err: axManual.err, walk: stats});
+}
+'''
+        rc, out, jerr = self._run_osascript(
+            jxa,
+            [self.cfg.app_name, label_regex, target.title, "1" if pick_last else "0"],
+            lang="JavaScript",
+            timeout=12,
+        )
+        if rc != 0 or not out:
+            return False, f"Ошибка Accessibility: {jerr or out}"
+        try:
+            res = json.loads(out)
+        except Exception:
+            return False, f"Ошибка ответа Accessibility: {out[:160]}"
+        if res.get("ax_manual_err"):
+            log.debug("AXManualAccessibility returned err=%s", res.get("ax_manual_err"))
+        self._log_walk_truncation("press_ide_button", res.get("walk"))
+        if res.get("ok"):
+            return True, f"{display_name} выполнено в «{target.title}»"
+        code = res.get("error")
+        if code == "NOT_RUNNING":
+            return False, f"{self.cfg.app_name} не запущен."
+        if code == "NO_WINDOWS":
+            return False, "Не найдено открытых окон Antigravity IDE."
+        if code == "NOT_FOUND":
+            return False, f"Кнопка «{display_name}» не найдена в окне «{target.title}»."
+        return False, f"Не удалось нажать «{display_name}»: {code}"
+
+    async def press_ide_button(
+        self,
+        label_regex: str,
+        display_name: str,
+        target_title: str | None = None,
+        target_index: int | None = None,
+        pick_last: bool = False,
+    ) -> tuple[bool, str]:
+        async with self.gui_lock:
+            return await asyncio.to_thread(
+                self._press_ide_button_sync,
+                label_regex,
+                display_name,
+                target_title,
+                target_index,
+                pick_last,
+            )
+
+    def _popup_interact_sync(
+        self,
+        popup_regex: str,
+        select_label: str | None,
+        target_title: str | None,
+        target_index: int | None,
+    ) -> tuple[bool, list[str] | str]:
+        """Open a popup button in Antigravity IDE directly in background, list items, or click one."""
+        target, err = self._resolve_target_for_action(target_title, target_index)
+        if err or not target:
+            return False, err or "Окно не найдено."
+
+        jxa = _JXA_COMMON + r'''
+var _POPUP_ROLES = {
+    "AXButton": true,
+    "AXPopUpButton": true,
+    "AXMenuButton": true,
+    "AXMenuItem": true,
+    "AXCheckBox": true,
+    "AXRadioButton": true
+};
+
+function scanInteractiveAndMenus(win) {
+    var items = [];
+    var menus = [];
+    var stats = walkAX(win, {maxDepth: 80, maxNodes: 25000}, function(el, depth, ancestors) {
+        var role = getStr(el, "AXRole");
+        if (role === "AXMenu") {
+            menus.push(el);
+            return true;
+        }
+        if (_POPUP_ROLES[role]) {
+            var lbl = (getStr(el, "AXTitle") || getStr(el, "AXDescription") || getStr(el, "AXValue")).replace(/\s+/g, " ").trim();
+            if (lbl) {
+                var inMenu = (role === "AXMenuItem");
+                if (!inMenu) {
+                    for (var a = ancestors.length - 1; a >= 0; a--) {
+                        if (getStr(ancestors[a], "AXRole") === "AXMenu") {
+                            inMenu = true;
+                            break;
+                        }
+                    }
+                }
+                items.push({el: el, role: role, label: lbl, inMenu: inMenu});
+            }
+        }
+        return true;
+    });
+    return {items: items, menus: menus, walk: stats};
+}
+
+function normLabel(s) {
+    return String(s || "")
+        .replace(/^[✓✔•▸›\-\s]+/, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toLowerCase();
+}
+
+function dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus) {
+    for (var i = 0; i < freshMenus.length; i++) {
+        try {
+            if ($.AXUIElementPerformAction(freshMenus[i], $("AXCancel")) === 0) {
+                return;
+            }
+        } catch (e) {}
+    }
+    if (ctx.info.winCount > 1 && !ctx.info.isMain) {
+        ensureTargetWindow(root, app, pid, winTitle, true, true);
+        delay(0.08);
+    } else if (targetWin) {
+        try { $.AXUIElementSetAttributeValue(targetWin, $("AXFocused"), $(true)); } catch (e) {}
+    }
+    sendKeyToPid(pid, 53, 0);
+}
+
+function run(argv) {
+    var appName = argv[0];
+    var popupPat = new RegExp(argv[1], "i");
+    var selectTarget = argv[2] || "";
+    var wantTitle = argv[3] || "";
+
+    var app = findRunningApp(appName);
+    if (!app) return JSON.stringify({ok: false, error: "NOT_RUNNING"});
+    var pid = getAppPid(app);
+    var root = $.AXUIElementCreateApplication(pid);
+    var axManual = enableManualAccessibility(root);
+
+    var ctx = ensureTargetWindow(root, app, pid, wantTitle, true, false);
+    if (!ctx.info) {
+        return JSON.stringify({ok: false, error: "NO_WINDOWS", ax_manual_err: axManual.err});
+    }
+    var targetWin = ctx.info.win;
+    var winTitle = ctx.info.title || wantTitle;
+
+    var before = scanInteractiveAndMenus(targetWin);
+    var beforeEls = before.items.map(function(x) { return x.el; });
+    var beforeMenus = before.menus;
+
+    var popups = before.items.filter(function(x) { return popupPat.test(x.label); });
+    if (popups.length === 0) {
+        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+        return JSON.stringify({ok: false, error: "POPUP_NOT_FOUND", ax_manual_err: axManual.err, walk: before.walk});
+    }
+
+    var pErr = $.AXUIElementPerformAction(popups[0].el, $("AXPress"));
+    if (pErr !== 0) {
+        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+        return JSON.stringify({ok: false, error: "POPUP_PRESS_FAILED", ax_manual_err: axManual.err});
+    }
+    delay(0.35);
+
+    var after = scanInteractiveAndMenus(targetWin);
+    var freshMenus = after.menus.filter(function(m) { return !containsElement(beforeMenus, m); });
+    var freshAll = [];
+    var freshMenuItems = [];
+    for (var a = 0; a < after.items.length; a++) {
+        var it = after.items[a];
+        if (!containsElement(beforeEls, it.el) && it.label.length >= 2 && it.label.length <= 120) {
+            freshAll.push(it);
+            if (it.role === "AXMenuItem" || it.inMenu) {
+                freshMenuItems.push(it);
+            }
+        }
+    }
+    var fresh = freshMenuItems.length > 0 ? freshMenuItems : freshAll;
+
+    if (!selectTarget) {
+        dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus);
+        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+        var seen = {};
+        var names = [];
+        for (var f = 0; f < fresh.length; f++) {
+            if (!seen[fresh[f].label]) {
+                seen[fresh[f].label] = true;
+                names.push(fresh[f].label);
+            }
+        }
+        return JSON.stringify({ok: true, items: names, ax_manual_err: axManual.err, walk: after.walk});
+    }
+
+    var wantLow = selectTarget.replace(/\s+/g, " ").trim().toLowerCase();
+    var wantNorm = normLabel(selectTarget);
+
+    var matches = fresh.filter(function(it) {
+        return it.label.replace(/\s+/g, " ").trim().toLowerCase() === wantLow;
+    });
+    if (matches.length === 0) {
+        matches = fresh.filter(function(it) { return normLabel(it.label) === wantNorm; });
+    }
+    if (matches.length > 1) {
+        dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus);
+        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+        return JSON.stringify({
+            ok: false,
+            error: "AMBIGUOUS_OPTION",
+            matches: matches.map(function(m) { return m.label; }),
+            ax_manual_err: axManual.err,
+            walk: after.walk
+        });
+    }
+    if (matches.length === 0) {
+        dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus);
+        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+        return JSON.stringify({ok: false, error: "OPTION_NOT_FOUND", ax_manual_err: axManual.err, walk: after.walk});
+    }
+    var chosen = matches[0];
+    var cErr = $.AXUIElementPerformAction(chosen.el, $("AXPress"));
+    if (cErr !== 0) {
+        dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus);
+        if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+        return JSON.stringify({ok: false, error: "OPTION_PRESS_FAILED", ax_manual_err: axManual.err, walk: after.walk});
+    }
+    if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
+    return JSON.stringify({ok: true, selected: chosen.label, ax_manual_err: axManual.err, walk: after.walk});
+}
+'''
+        rc, out, jerr = self._run_osascript(
+            jxa,
+            [self.cfg.app_name, popup_regex, select_label or "", target.title],
+            lang="JavaScript",
+            timeout=15,
+        )
+        if rc != 0 or not out:
+            return False, f"Ошибка Accessibility: {jerr or out}"
+        try:
+            res = json.loads(out)
+        except Exception:
+            return False, f"Ошибка ответа: {out[:160]}"
+        if res.get("ax_manual_err"):
+            log.debug("AXManualAccessibility returned err=%s", res.get("ax_manual_err"))
+        self._log_walk_truncation("popup_interact", res.get("walk"))
+        if not res.get("ok"):
+            code = res.get("error")
+            if code == "AMBIGUOUS_OPTION":
+                return False, f"Неоднозначный выбор: {', '.join(res.get('matches') or [])}"
+            return False, str(code or "Ошибка")
+        if select_label is None:
+            return True, list(res.get("items") or [])
+        return True, str(res.get("selected") or select_label)
+
+    async def list_popup_options(
+        self,
+        popup_regex: str,
+        target_title: str | None = None,
+        target_index: int | None = None,
+    ) -> tuple[bool, list[str] | str]:
+        async with self.gui_lock:
+            return await asyncio.to_thread(
+                self._popup_interact_sync, popup_regex, None, target_title, target_index
+            )
+
+    async def select_popup_option(
+        self,
+        popup_regex: str,
+        option_label: str,
+        target_title: str | None = None,
+        target_index: int | None = None,
+    ) -> tuple[bool, str]:
+        async with self.gui_lock:
+            ok, res = await asyncio.to_thread(
+                self._popup_interact_sync, popup_regex, option_label, target_title, target_index
+            )
+            return ok, str(res)

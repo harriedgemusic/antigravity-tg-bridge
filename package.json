@@ -1,0 +1,337 @@
+{
+  "name": "antigravity-tg-bridge",
+  "displayName": "Antigravity Telegram Bridge",
+  "description": "Control and mirror Antigravity IDE from Telegram with auto-start, Keychain-secured credentials, and a built-in settings page.",
+  "version": "0.1.0",
+  "publisher": "harriedgemusic",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "homepage": "https://github.com/harriedgemusic/antigravity-tg-bridge",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/harriedgemusic/antigravity-tg-bridge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/harriedgemusic/antigravity-tg-bridge/issues"
+  },
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "os": [
+    "darwin"
+  ],
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "antigravity",
+    "telegram",
+    "bot",
+    "remote",
+    "bridge",
+    "macOS"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test:ts": "node --experimental-strip-types --test test/*.test.ts",
+    "test:py": "python3 -m unittest discover -s tests -v",
+    "package": "npm run typecheck && npm run build && vsce package --no-dependencies"
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "antigravity-tg-bridge",
+          "title": "Telegram Bridge",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "antigravity-tg-bridge": [
+        {
+          "type": "webview",
+          "id": "antigravityTgBridge.statusView",
+          "name": "Telegram Bridge"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "antigravityTgBridge.openSettings",
+        "title": "Antigravity Telegram Bridge: Open Settings",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "antigravityTgBridge.start",
+        "title": "Antigravity Telegram Bridge: Start Bot",
+        "icon": "$(play)"
+      },
+      {
+        "command": "antigravityTgBridge.stop",
+        "title": "Antigravity Telegram Bridge: Stop Bot",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "antigravityTgBridge.restart",
+        "title": "Antigravity Telegram Bridge: Restart Bot",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "antigravityTgBridge.testConnection",
+        "title": "Antigravity Telegram Bridge: Test Telegram Connection",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "antigravityTgBridge.showLogs",
+        "title": "Antigravity Telegram Bridge: Show Logs",
+        "icon": "$(output)"
+      },
+      {
+        "command": "antigravityTgBridge.installDependencies",
+        "title": "Antigravity Telegram Bridge: Install / Repair Python Dependencies",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "antigravityTgBridge.importEnv",
+        "title": "Antigravity Telegram Bridge: Import Credentials from .env File",
+        "icon": "$(key)"
+      },
+      {
+        "command": "antigravityTgBridge.installHooks",
+        "title": "Antigravity Telegram Bridge: Install Lifecycle Hooks",
+        "icon": "$(zap)"
+      },
+      {
+        "command": "antigravityTgBridge.removeHooks",
+        "title": "Antigravity Telegram Bridge: Remove Lifecycle Hooks",
+        "icon": "$(trash)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "antigravityTgBridge.openSettings",
+          "when": "view == antigravityTgBridge.statusView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "antigravityTgBridge.restart",
+          "when": "view == antigravityTgBridge.statusView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "antigravityTgBridge.showLogs",
+          "when": "view == antigravityTgBridge.statusView",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Antigravity Telegram Bridge",
+      "properties": {
+        "antigravityTgBridge.autoStart": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Automatically start the Telegram bridge bot when Antigravity IDE launches (when a bot token is saved in Keychain)."
+        },
+        "antigravityTgBridge.pythonPath": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Optional path to a Python 3.10+ executable. Leave empty for automatic detection."
+        },
+        "antigravityTgBridge.autoSubmit": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Automatically submit prompts after pasting text or attachments into Antigravity IDE."
+        },
+        "antigravityTgBridge.mirrorEnabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Mirror Antigravity replies and events to Telegram."
+        },
+        "antigravityTgBridge.showProgress": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Show live progress and tool call updates in Telegram."
+        },
+        "antigravityTgBridge.sendTempMedia": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Send generated images and media artifacts from transcripts to Telegram."
+        },
+        "antigravityTgBridge.restoreClipboard": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Restore the previous clipboard content after pasting text into the IDE."
+        },
+        "antigravityTgBridge.focusChatShortcut": {
+          "type": "string",
+          "enum": [
+            "cmd+l",
+            "cmd+shift+l",
+            "none"
+          ],
+          "default": "cmd+l",
+          "scope": "application",
+          "description": "Keyboard shortcut used to focus the chat input before pasting."
+        },
+        "antigravityTgBridge.submitKey": {
+          "type": "string",
+          "enum": [
+            "ctrl+enter",
+            "cmd+enter",
+            "enter"
+          ],
+          "default": "ctrl+enter",
+          "scope": "application",
+          "description": "Key combination used to submit the prompt in Antigravity IDE."
+        },
+        "antigravityTgBridge.projectsRoots": {
+          "type": "string",
+          "default": "~/Documents/repos",
+          "scope": "application",
+          "description": "Comma-separated directories scanned for quick project switching."
+        },
+        "antigravityTgBridge.browserDefaultDir": {
+          "type": "string",
+          "default": "~/Documents/repos",
+          "scope": "application",
+          "description": "Default starting directory for the interactive Telegram folder browser."
+        },
+        "antigravityTgBridge.allowUnrestrictedFs": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Allow browsing folders outside Projects Roots from Telegram (disabled by default for safety)."
+        },
+        "antigravityTgBridge.realtimeSyncEnabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Enable instant FSEvents + macOS AXObserver synchronization."
+        },
+        "antigravityTgBridge.realtimeDebounceMs": {
+          "type": "number",
+          "default": 40,
+          "minimum": 10,
+          "maximum": 2000,
+          "scope": "application",
+          "description": "Debounce delay in milliseconds for realtime sync events."
+        },
+        "antigravityTgBridge.pollIntervalSec": {
+          "type": "number",
+          "default": 0.8,
+          "minimum": 0.25,
+          "maximum": 30,
+          "scope": "application",
+          "description": "Transcript polling interval in seconds when realtime sync is disabled."
+        },
+        "antigravityTgBridge.pollFallbackIntervalSec": {
+          "type": "number",
+          "default": 5.0,
+          "minimum": 0.5,
+          "maximum": 60,
+          "scope": "application",
+          "description": "Fallback polling interval in seconds when realtime sync is enabled."
+        },
+        "antigravityTgBridge.topicSyncIntervalSec": {
+          "type": "number",
+          "default": 15.0,
+          "minimum": 1,
+          "maximum": 300,
+          "scope": "application",
+          "description": "Fallback forum topic sync interval in seconds."
+        },
+        "antigravityTgBridge.infoDeleteDelaySec": {
+          "type": "number",
+          "default": 1.0,
+          "minimum": 0.1,
+          "maximum": 30,
+          "scope": "application",
+          "description": "Delay in seconds before transient informational messages auto-delete."
+        },
+        "antigravityTgBridge.hookServerEnabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Enable the local HTTP server for optional Antigravity lifecycle hooks."
+        },
+        "antigravityTgBridge.hookServerHost": {
+          "type": "string",
+          "default": "127.0.0.1",
+          "scope": "application",
+          "description": "Host interface for the lifecycle hook server (non-loopback requires a Hook Server Token in Keychain)."
+        },
+        "antigravityTgBridge.hookServerPort": {
+          "type": "number",
+          "default": 8765,
+          "minimum": 1,
+          "maximum": 65535,
+          "scope": "application",
+          "description": "Port for the local lifecycle hook HTTP server."
+        },
+        "antigravityTgBridge.appName": {
+          "type": "string",
+          "default": "Antigravity IDE",
+          "scope": "application",
+          "description": "macOS application name for Accessibility and AppleScript targeting."
+        },
+        "antigravityTgBridge.ideCliPath": {
+          "type": "string",
+          "default": "/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide",
+          "scope": "application",
+          "description": "Path to the Antigravity IDE CLI executable."
+        },
+        "antigravityTgBridge.agyCliPath": {
+          "type": "string",
+          "default": "~/.gemini/bin/agy",
+          "scope": "application",
+          "description": "Path to the agy CLI executable used for model quota lookups."
+        },
+        "antigravityTgBridge.dataDir": {
+          "type": "string",
+          "default": "~/.gemini/antigravity",
+          "scope": "application",
+          "description": "Path to the Antigravity data directory containing brain/ and conversation_summaries.db."
+        },
+        "antigravityTgBridge.storageJsonPath": {
+          "type": "string",
+          "default": "~/Library/Application Support/Antigravity IDE/User/globalStorage/storage.json",
+          "scope": "application",
+          "description": "Path to Antigravity IDE globalStorage/storage.json."
+        },
+        "antigravityTgBridge.uiLanguage": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "en",
+            "ru"
+          ],
+          "default": "auto",
+          "scope": "application",
+          "description": "Language for the extension settings page and sidebar UI."
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.95.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

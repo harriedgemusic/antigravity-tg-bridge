@@ -1,0 +1,26 @@
+# Secrets & local runtime state (NEVER commit!)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.token
+hook_target.json
+runtime/
+venv/
+.venv/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Node / extension build artifacts
+node_modules/
+dist/
+*.vsix
+*.tsbuildinfo
+
+# OS & editor files
+.DS_Store
+.vscode/
