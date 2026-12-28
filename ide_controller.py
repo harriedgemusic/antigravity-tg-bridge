@@ -1108,6 +1108,10 @@ function run(argv) {
     var winTitle = ctx.info.title || wantTitle;
     if (restore && !ctx.wasActive) {
         restoreFrontApp(ctx.prevApp, pid);
+    } else if (!restore) {
+        try { $.AXUIElementSetAttributeValue(ctx.info.win, $("AXMain"), $(true)); } catch (e) {}
+        try { $.AXUIElementPerformAction(ctx.info.win, $("AXRaise")); } catch (e) {}
+        try { app.activateWithOptions(2); } catch (e) {}
     }
     return JSON.stringify({ok: true, title: winTitle});
 }

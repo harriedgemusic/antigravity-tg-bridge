@@ -1550,9 +1550,9 @@ class BotHandlers:
         )
         rows: list[list[InlineKeyboardButton]] = []
         subtitle = (
-            mdv2_italic("Нажмите на окно — откроется его топик; 🎯 — выбрать окно по умолчанию для ЛС/General.")
+            mdv2_italic("Нажмите на окно — откроется его топик; 🎯 Фокус — сфокусировать окно IDE и выбрать его по умолчанию для ЛС/General.")
             if self.cfg.forum_chat_id
-            else mdv2_italic("При переключении история чата бота очистится и загрузятся 5 последних сообщений IDE.")
+            else mdv2_italic("Нажмите на окно — переключить чат (очистит историю и загрузит 5 последних сообщений); 🎯 Фокус — сфокусировать окно IDE без очистки.")
         )
         lines = [
             mdv2_bold("🪟 Окна Antigravity IDE"),
@@ -1582,12 +1582,21 @@ class BotHandlers:
                     if winfo and winfo.get("thread_id"):
                         url = self._forum_topic_url(int(winfo["thread_id"]))
                         if url:
-                            row = [InlineKeyboardButton(text=btn_label, url=url)]
-                            if not is_sel:
-                                row.append(InlineKeyboardButton(text="🎯", callback_data=f"win:{tok}"))
-                            rows.append(row)
+                            rows.append(
+                                [
+                                    InlineKeyboardButton(text=btn_label, url=url),
+                                    InlineKeyboardButton(text="🎯 Фокус", callback_data=f"win:{tok}"),
+                                ]
+                            )
                             continue
-                rows.append([InlineKeyboardButton(text=btn_label, callback_data=f"win:{tok}")])
+                    rows.append([InlineKeyboardButton(text=btn_label, callback_data=f"win:{tok}")])
+                else:
+                    rows.append(
+                        [
+                            InlineKeyboardButton(text=btn_label, callback_data=f"win:{tok}"),
+                            InlineKeyboardButton(text="🎯 Фокус", callback_data=f"winf:{tok}"),
+                        ]
+                    )
         rows.append(
             [
                 InlineKeyboardButton(text="➕ Новое окно", callback_data="act:newwin"),
@@ -3690,12 +3699,14 @@ class BotHandlers:
                 label="Режим",
             )
 
-        # ---- Window switching (clears bot history + sends last 5 IDE messages) ----
-        @r.callback_query(F.data.startswith("win:"))
+        # ---- Window switching / focusing ----
+        @r.callback_query(F.data.startswith("win:") | F.data.startswith("winf:"))
         async def cb_switch_win(callback: CallbackQuery) -> None:
             if not await self._guard_callback(callback):
                 return
-            parts = (callback.data or "").split(":", 1)
+            data = callback.data or ""
+            focus_only = data.startswith("winf:")
+            parts = data.split(":", 1)
             if len(parts) != 2 or not parts[1]:
                 await self._answer_callback_safe(callback, "Некорректные данные", show_alert=True)
                 return
@@ -3713,8 +3724,11 @@ class BotHandlers:
                 await self._answer_callback_safe(callback, "Окно больше не открыто.", show_alert=True)
                 return
 
+            bring_to_front = focus_only or bool(self.cfg.forum_chat_id)
             ok, title = await self.ide.focus_window(
-                index=target_win.index, title=target_win.title
+                index=target_win.index,
+                title=target_win.title,
+                restore_focus=(not bring_to_front),
             )
             if not ok:
                 await self._answer_callback_safe(callback, title[:180], show_alert=True)
@@ -3727,17 +3741,20 @@ class BotHandlers:
             self.state.target_window_index = active_win.index
             self.state.target_window_title = active_win.title
             await self._save_state()
-            await self._answer_callback_safe(callback, f"Выбрано: {title[:60]}")
+            await self._answer_callback_safe(
+                callback,
+                f"Фокус: {title[:60]}" if bring_to_front else f"Выбрано: {title[:60]}",
+            )
 
             chat_id = callback.message.chat.id if callback.message else callback.from_user.id
             eff_tid = _normalize_thread_id(callback.message.message_thread_id) if callback.message else None
 
-            if self.cfg.forum_chat_id:
+            if self.cfg.forum_chat_id or focus_only:
                 if callback.message:
                     text, kb = await self._windows_text_and_kb()
                     await self._edit_mdv2(callback.message, text, reply_markup=kb)
                 await self.send_temp_info(
-                    chat_id, f"🎯 Активное окно: {mdv2_code(label)}", message_thread_id=eff_tid
+                    chat_id, f"🎯 Фокус на окне: {mdv2_code(label)}", message_thread_id=eff_tid
                 )
                 return
 

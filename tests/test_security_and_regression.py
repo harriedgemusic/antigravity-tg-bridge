@@ -780,6 +780,95 @@ class HandlersAndBotTests(unittest.IsolatedAsyncioTestCase):
             sent_text = h.send_temp_info.call_args.args[1]
             self.assertIn("личном чате", sent_text)
 
+    async def test_windows_menu_focus_buttons_forum_and_dm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            w1 = ide_controller.IDEWindow(index=1, title="proj1", project_path="/repos/p1", project_name="p1")
+            w2 = ide_controller.IDEWindow(index=2, title="proj2", project_path="/repos/p2", project_name="p2")
+            st = state_mod.BridgeState(root / "rt/state.json")
+            st.window_topics["/repos/p1"] = {"thread_id": 10, "title": "proj1"}
+            st.window_topics["/repos/p2"] = {"thread_id": 20, "title": "proj2"}
+            st.target_window_index = 1
+            st.target_window_title = "proj1"
+
+            ide = SimpleNamespace(
+                list_windows=AsyncMock(return_value=[w1, w2]),
+                resolve_target_window=lambda wins, _t, _i: wins[0] if wins else None,
+                focus_window=AsyncMock(return_value=(True, "proj2")),
+            )
+            watcher = SimpleNamespace()
+            bot = SimpleNamespace()
+
+            # Forum mode: every window with topic URL gets a 🎯 Фокус button (including selected window)
+            cfg_forum = config_mod.Config(
+                bot_token="123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                allowed_user_ids={1},
+                forum_chat_id=-1001,
+                runtime_dir=root / "rt",
+                inbox_dir=root / "rt/inbox",
+                state_file=root / "rt/state.json",
+            )
+            hf = handlers.BotHandlers(bot, cfg_forum, st, ide, watcher)
+            hf.send_temp_info = AsyncMock()
+            hf._edit_mdv2 = AsyncMock()
+            _, forum_kb = await hf._windows_text_and_kb()
+            focus_btns = [
+                b for row in forum_kb.inline_keyboard for b in row
+                if b.text == "🎯 Фокус" and b.callback_data and b.callback_data.startswith("win:")
+            ]
+            self.assertEqual(len(focus_btns), 2)
+
+            cb_switch = next(
+                hr.callback for hr in hf.router.callback_query.handlers if hr.callback.__name__ == "cb_switch_win"
+            )
+            cb_msg = SimpleNamespace(chat=SimpleNamespace(id=-1001, type="supergroup"), message_id=50, message_thread_id=10)
+            q_forum = SimpleNamespace(
+                data=focus_btns[1].callback_data,
+                from_user=SimpleNamespace(id=1),
+                message=cb_msg,
+                answer=AsyncMock(),
+            )
+            await cb_switch(q_forum)
+            ide.focus_window.assert_awaited_with(index=2, title="proj2", restore_focus=False)
+            self.assertEqual(st.target_window_index, 2)
+            self.assertEqual(st.target_window_title, "proj2")
+
+            # DM mode: every window gets both switch (win:) and focus-without-clear (winf:)
+            ide.focus_window.reset_mock()
+            cfg_dm = config_mod.Config(
+                bot_token="123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                allowed_user_ids={1},
+                forum_chat_id=None,
+                runtime_dir=root / "rt",
+                inbox_dir=root / "rt/inbox",
+                state_file=root / "rt/state.json",
+            )
+            hd = handlers.BotHandlers(bot, cfg_dm, st, ide, watcher)
+            hd.send_temp_info = AsyncMock()
+            hd._edit_mdv2 = AsyncMock()
+            hd.clear_chat_history = AsyncMock()
+            hd.send_last_ide_messages = AsyncMock()
+            _, dm_kb = await hd._windows_text_and_kb()
+            dm_focus_btns = [
+                b for row in dm_kb.inline_keyboard for b in row
+                if b.text == "🎯 Фокус" and b.callback_data and b.callback_data.startswith("winf:")
+            ]
+            self.assertEqual(len(dm_focus_btns), 2)
+
+            cb_switch_dm = next(
+                hr.callback for hr in hd.router.callback_query.handlers if hr.callback.__name__ == "cb_switch_win"
+            )
+            q_dm = SimpleNamespace(
+                data=dm_focus_btns[1].callback_data,
+                from_user=SimpleNamespace(id=1),
+                message=SimpleNamespace(chat=SimpleNamespace(id=1, type="private"), message_id=60, message_thread_id=None),
+                answer=AsyncMock(),
+            )
+            await cb_switch_dm(q_dm)
+            ide.focus_window.assert_awaited_with(index=2, title="proj2", restore_focus=False)
+            hd.clear_chat_history.assert_not_awaited()
+            hd.send_last_ide_messages.assert_not_awaited()
+
     async def test_deleted_chat_deletes_topic_while_archived_only_closes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
