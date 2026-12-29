@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlparse
 
 from config import Config
 from formatting import is_image_path
+import mac_ax
 
 log = logging.getLogger(__name__)
 
@@ -80,6 +81,9 @@ function hasAction(el, actionName) {
 function enableManualAccessibility(root) {
     if (!root) return {ok: false, err: -1};
     try {
+        if (getBool(root, "AXManualAccessibility") === true) {
+            return {ok: true, err: 0};
+        }
         var err = Number($.AXUIElementSetAttributeValue(root, $("AXManualAccessibility"), $(true)));
         if (err === 0) {
             delay(0.15);
@@ -173,6 +177,8 @@ function containsElement(list, el) {
     return false;
 }
 
+var _SAFE_LEAF_ROLES = {"AXStaticText": true, "AXImage": true, "AXListMarker": true};
+
 function walkAX(root, opts, visitor) {
     var maxDepth = (opts && opts.maxDepth) ? opts.maxDepth : 80;
     var maxNodes = (opts && opts.maxNodes) ? opts.maxNodes : 25000;
@@ -180,6 +186,33 @@ function walkAX(root, opts, visitor) {
     var truncated = false;
     var reason = "";
     var ancestors = [];
+    var ancestorBuckets = {};
+
+    function hasAncestor(el) {
+        var h = "";
+        try { h = String($.CFHash(el)); } catch (e) { return containsElement(ancestors, el); }
+        var bucket = ancestorBuckets[h];
+        return bucket ? containsElement(bucket, el) : false;
+    }
+
+    function pushAncestor(el) {
+        ancestors.push(el);
+        var h = "";
+        try { h = String($.CFHash(el)); } catch (e) { return ""; }
+        if (!ancestorBuckets[h]) ancestorBuckets[h] = [];
+        ancestorBuckets[h].push(el);
+        return h;
+    }
+
+    function popAncestor(h) {
+        ancestors.pop();
+        if (!h) return;
+        var bucket = ancestorBuckets[h];
+        if (bucket) {
+            bucket.pop();
+            if (bucket.length === 0) delete ancestorBuckets[h];
+        }
+    }
 
     function step(el, depth) {
         if (!el) return true;
@@ -193,17 +226,19 @@ function walkAX(root, opts, visitor) {
             reason = "max_nodes";
             return false;
         }
-        if (containsElement(ancestors, el)) {
+        if (ancestors.length > 0 && hasAncestor(el)) {
             truncated = true;
             if (!reason) reason = "cycle";
             return true;
         }
         visited++;
-        var keepGoing = visitor(el, depth, ancestors);
+        var role = getStr(el, "AXRole");
+        var keepGoing = visitor(el, depth, ancestors, role);
         if (keepGoing === false) return false;
+        if (_SAFE_LEAF_ROLES[role]) return true;
         var ch = getArr(el, "AXChildren");
         if (ch) {
-            ancestors.push(el);
+            var bucketKey = pushAncestor(el);
             try {
                 for (var i = 0; i < ch.count; i++) {
                     if (step(ch.objectAtIndex(i), depth + 1) === false) {
@@ -211,7 +246,7 @@ function walkAX(root, opts, visitor) {
                     }
                 }
             } finally {
-                ancestors.pop();
+                popAncestor(bucketKey);
             }
         }
         return true;
@@ -479,27 +514,34 @@ function findPairedSendButton(ta) {
 
 function findPromptAndSend(win) {
     var candidates = [];
-    var stats = walkAX(win, {maxDepth: 80, maxNodes: 25000}, function(el, depth) {
-        if (getStr(el, "AXRole") === "AXTextArea") {
+    var fallbackTas = [];
+    var stats = walkAX(win, {maxDepth: 80, maxNodes: 25000}, function(el, depth, _anc, role) {
+        if (role === "AXTextArea") {
             var desc = getStr(el, "AXDescription").trim();
             var title = getStr(el, "AXTitle").trim();
             var ph = getStr(el, "AXPlaceholderValue").trim();
             var label = desc || title || ph;
             var score = 0;
-            var pairedBtn = null;
             if (/^message input$/i.test(desc)) score = 100;
             else if (/message input/i.test(label)) score = 80;
             else if (/(message|ask|prompt|введите|сообщение|chat|follow.?up|reply|запрос|чат)/i.test(label)) score = 50;
-            else {
-                pairedBtn = findPairedSendButton(el);
-                if (pairedBtn) score = 25;
-            }
             if (score > 0) {
-                candidates.push({el: el, label: label, score: score, depth: depth, sendBtn: pairedBtn});
+                candidates.push({el: el, label: label, score: score, depth: depth, sendBtn: null});
+            } else {
+                fallbackTas.push({el: el, label: label, depth: depth});
             }
         }
         return true;
     });
+    if (candidates.length === 0) {
+        for (var i = 0; i < fallbackTas.length; i++) {
+            var ft = fallbackTas[i];
+            var pairedBtn = findPairedSendButton(ft.el);
+            if (pairedBtn) {
+                candidates.push({el: ft.el, label: ft.label, score: 25, depth: ft.depth, sendBtn: pairedBtn});
+            }
+        }
+    }
     if (candidates.length === 0) return {ta: null, sendBtn: null, walk: stats};
     candidates.sort(function(a, b) {
         if (b.score !== a.score) return b.score - a.score;
@@ -904,21 +946,39 @@ function run(argv) {
     return JSON.stringify(out);
 }
 '''
-        rc, out, err = self._run_osascript(jxa, [self.cfg.app_name], lang="JavaScript", timeout=10)
         raw_items: list[dict[str, Any]] = []
         list_ok = False
-        if rc == 0 and out:
+        if mac_ax.is_available():
             try:
-                parsed = json.loads(out)
-                if isinstance(parsed, list):
-                    raw_items = parsed
+                res = mac_ax.list_windows(self.cfg.app_name, timeout_sec=6.0)
+                if res.get("ok") and isinstance(res.get("windows"), list):
+                    raw_items = res["windows"]
                     list_ok = True
+                elif res.get("error") == "TIMEOUT":
+                    log.warning("list_windows native AX timed out; falling back to System Events")
                 else:
-                    log.warning("list_windows JXA returned non-list JSON: %s", type(parsed).__name__)
+                    log.warning("list_windows native AX failed (%s); falling back to JXA", res.get("error"))
+                    res = None
             except Exception as exc:
-                log.warning("list_windows JXA JSON parse failed: %s", exc)
+                log.warning("list_windows native AX exception: %s; falling back to JXA", exc)
+                res = None
         else:
-            log.warning("list_windows JXA failed (rc=%s): %s", rc, err)
+            res = None
+
+        if not list_ok and res is None:
+            rc, out, err = self._run_osascript(jxa, [self.cfg.app_name], lang="JavaScript", timeout=10)
+            if rc == 0 and out:
+                try:
+                    parsed = json.loads(out)
+                    if isinstance(parsed, list):
+                        raw_items = parsed
+                        list_ok = True
+                    else:
+                        log.warning("list_windows JXA returned non-list JSON: %s", type(parsed).__name__)
+                except Exception as exc:
+                    log.warning("list_windows JXA JSON parse failed: %s", exc)
+            else:
+                log.warning("list_windows JXA failed (rc=%s): %s", rc, err)
 
         # Fallback to System Events if JXA failed OR returned invalid JSON
         if not list_ok:
@@ -983,7 +1043,8 @@ end run
         return windows
 
     async def list_windows_checked(self) -> tuple[list[IDEWindow], bool]:
-        return await asyncio.to_thread(self.list_windows_checked_sync)
+        async with self.gui_lock:
+            return await asyncio.to_thread(self.list_windows_checked_sync)
 
     async def list_windows(self) -> list[IDEWindow]:
         windows, _ = await self.list_windows_checked()
@@ -1116,18 +1177,29 @@ function run(argv) {
     return JSON.stringify({ok: true, title: winTitle});
 }
 '''
-        rc, out, err = self._run_osascript(
-            jxa,
-            [self.cfg.app_name, target.title, "1" if restore_focus else "0"],
-            lang="JavaScript",
-            timeout=12,
-        )
-        if rc != 0 or not out:
-            return False, f"Ошибка переключения окна: {err or out}"
-        try:
-            res = json.loads(out)
-        except Exception:
-            return False, f"Ошибка переключения окна: {out[:160]}"
+        res: dict[str, Any] | None = None
+        if mac_ax.is_available():
+            try:
+                native_res = mac_ax.focus_window(self.cfg.app_name, target.title, restore_focus)
+                if native_res.get("error") != "UNAVAILABLE":
+                    res = native_res
+            except Exception as exc:
+                log.warning("focus_window native AX exception: %s", exc)
+                return False, f"Ошибка переключения окна: {exc}"
+
+        if res is None:
+            rc, out, err = self._run_osascript(
+                jxa,
+                [self.cfg.app_name, target.title, "1" if restore_focus else "0"],
+                lang="JavaScript",
+                timeout=12,
+            )
+            if rc != 0 or not out:
+                return False, f"Ошибка переключения окна: {err or out}"
+            try:
+                res = json.loads(out)
+            except Exception:
+                return False, f"Ошибка переключения окна: {out[:160]}"
         if not res.get("ok"):
             code = res.get("error")
             if code == "not_running":
@@ -1557,6 +1629,7 @@ function run(argv) {
                     return finish({ok: false, error: "PROMPT_FOCUS_FAILED", walk: pair.walk});
                 }
                 var beforeVal2 = getStr(pair.ta, "AXValue");
+                var wasSendReady2 = Boolean(pair.sendBtn && getBool(pair.sendBtn, "AXEnabled") === true);
                 var pastedViaMenu = pressEditPasteMenu(root);
                 if (!pastedViaMenu) {
                     if (!sendKeyToPid(pid, 9, $.kCGEventFlagMaskCommand)) {
@@ -1565,7 +1638,8 @@ function run(argv) {
                 }
                 delay(0.35);
                 var afterVal2 = getStr(pair.ta, "AXValue");
-                if (afterVal2 === beforeVal2) {
+                var sendReadyNow2 = Boolean(pair.sendBtn && getBool(pair.sendBtn, "AXEnabled") === true);
+                if (afterVal2 === beforeVal2 && !(!wasSendReady2 && sendReadyNow2)) {
                     return finish({ok: false, error: "PASTE_NOT_VERIFIED", walk: pair.walk});
                 }
             }
@@ -1577,7 +1651,9 @@ function run(argv) {
         // Prefer pressing the paired "Send message" button directly via AXPress (background-safe)
         var btnReady = false;
         for (var t = 0; t < 4; t++) {
-            pair = findPromptAndSend(win);
+            if (t > 0 || !pair.sendBtn) {
+                pair = findPromptAndSend(win);
+            }
             if (pair.sendBtn && getBool(pair.sendBtn, "AXEnabled") === true) {
                 if ($.AXUIElementPerformAction(pair.sendBtn, $("AXPress")) === 0) {
                     submittedBy = "ax_send";
@@ -1605,31 +1681,55 @@ function run(argv) {
     return finish({ok: true, title: winTitle, submitted: submittedBy, walk: pair.walk});
 }
 '''
-        rc, out, err = self._run_osascript(
-            jxa,
-            [
-                self.cfg.app_name,
-                target_title,
-                shortcut,
-                "1" if do_paste else "0",
-                "1" if submit else "0",
-                str(submit_flags),
-                "1" if verify_text_change else "0",
-            ],
-            lang="JavaScript",
-            timeout=18,
-        )
-        if rc != 0 or not out:
-            return False, err or out or "osascript error"
-        try:
-            res = json.loads(out)
-        except Exception:
-            return False, out[:180]
+        res: dict[str, Any] | None = None
+        if mac_ax.is_available():
+            try:
+                native_res = mac_ax.paste_submit(
+                    self.cfg.app_name,
+                    target_title,
+                    shortcut,
+                    do_paste,
+                    submit,
+                    submit_flags,
+                    verify_text_change,
+                    timeout_sec=14.0,
+                )
+                if native_res.get("error") != "UNAVAILABLE":
+                    res = native_res
+            except Exception as exc:
+                log.warning("paste_submit native AX exception (title=%r): %s", target_title, exc)
+                return False, str(exc)
+
+        if res is None:
+            rc, out, err = self._run_osascript(
+                jxa,
+                [
+                    self.cfg.app_name,
+                    target_title,
+                    shortcut,
+                    "1" if do_paste else "0",
+                    "1" if submit else "0",
+                    str(submit_flags),
+                    "1" if verify_text_change else "0",
+                ],
+                lang="JavaScript",
+                timeout=18,
+            )
+            if rc != 0 or not out:
+                msg = err or out or "osascript error"
+                log.warning("paste_submit JXA failed (rc=%s, title=%r): %s", rc, target_title, msg)
+                return False, msg
+            try:
+                res = json.loads(out)
+            except Exception:
+                log.warning("paste_submit JXA bad JSON (title=%r): %s", target_title, out[:180])
+                return False, out[:180]
         if res.get("ax_manual_err"):
             log.debug("AXManualAccessibility returned err=%s", res.get("ax_manual_err"))
         self._log_walk_truncation("paste_submit", res.get("walk"))
         if not res.get("ok"):
             code = res.get("error")
+            log.warning("paste_submit failed (code=%s, title=%r, walk=%s)", code, target_title, res.get("walk"))
             error_map = {
                 "NOT_RUNNING": f"{self.cfg.app_name} не запущен.",
                 "WINDOW_NOT_FOUND": "Выбранное окно больше не существует или недоступно.",
@@ -1638,6 +1738,7 @@ function run(argv) {
                 "PASTE_NOT_VERIFIED": "Не удалось подтвердить вставку текста в поле ввода.",
                 "SUBMIT_FOCUS_FAILED": "Не удалось сфокусировать поле ввода для отправки.",
                 "KEY_EVENT_FAILED": "Не удалось создать событие клавиатуры macOS.",
+                "TIMEOUT": "Таймаут Accessibility при обращении к окну IDE.",
             }
             return False, error_map.get(code, str(code or "Ошибка вставки"))
         return True, str(res.get("title") or target_title)
@@ -1859,15 +1960,26 @@ function run(argv) {
     return JSON.stringify({ok: true, title: ctx.info.title || wantTitle});
 }
 '''
-        rc, out, jerr = self._run_osascript(
-            jxa, [self.cfg.app_name, target.title], lang="JavaScript", timeout=10
-        )
-        if rc != 0 or not out:
-            return False, jerr or out or "osascript error"
-        try:
-            res = json.loads(out)
-        except Exception:
-            return False, out[:160]
+        res: dict[str, Any] | None = None
+        if mac_ax.is_available():
+            try:
+                native_res = mac_ax.send_escape(self.cfg.app_name, target.title)
+                if native_res.get("error") != "UNAVAILABLE":
+                    res = native_res
+            except Exception as exc:
+                log.warning("send_escape native AX exception (title=%r): %s", target.title, exc)
+                return False, str(exc)
+
+        if res is None:
+            rc, out, jerr = self._run_osascript(
+                jxa, [self.cfg.app_name, target.title], lang="JavaScript", timeout=10
+            )
+            if rc != 0 or not out:
+                return False, jerr or out or "osascript error"
+            try:
+                res = json.loads(out)
+            except Exception:
+                return False, out[:160]
         if not res.get("ok"):
             return False, str(res.get("error") or "Ошибка отправки Escape")
         return True, str(res.get("title") or target.title)
@@ -1963,18 +2075,31 @@ function run(argv) {
     return JSON.stringify({ok: false, error: "PRESS_FAILED", matched: matches.length, ax_manual_err: axManual.err, walk: stats});
 }
 '''
-        rc, out, jerr = self._run_osascript(
-            jxa,
-            [self.cfg.app_name, label_regex, target.title],
-            lang="JavaScript",
-            timeout=15,
-        )
-        if rc != 0 or not out:
-            return False, f"Ошибка Accessibility: {jerr or out}"
-        try:
-            res = json.loads(out)
-        except Exception:
-            return False, f"Ошибка ответа Accessibility: {out[:160]}"
+        res: dict[str, Any] | None = None
+        if mac_ax.is_available():
+            try:
+                native_res = mac_ax.press_changes_button(
+                    self.cfg.app_name, label_regex, target.title, timeout_sec=10.0
+                )
+                if native_res.get("error") != "UNAVAILABLE":
+                    res = native_res
+            except Exception as exc:
+                log.warning("press_changes_button native AX exception (title=%r): %s", target.title, exc)
+                return False, f"Ошибка Accessibility: {exc}"
+
+        if res is None:
+            rc, out, jerr = self._run_osascript(
+                jxa,
+                [self.cfg.app_name, label_regex, target.title],
+                lang="JavaScript",
+                timeout=15,
+            )
+            if rc != 0 or not out:
+                return False, f"Ошибка Accessibility: {jerr or out}"
+            try:
+                res = json.loads(out)
+            except Exception:
+                return False, f"Ошибка ответа Accessibility: {out[:160]}"
         if res.get("ax_manual_err"):
             log.debug("AXManualAccessibility returned err=%s", res.get("ax_manual_err"))
         self._log_walk_truncation("press_changes_button", res.get("walk"))
@@ -1985,6 +2110,8 @@ function run(argv) {
             return False, f"{self.cfg.app_name} не запущен."
         if code == "NO_WINDOWS":
             return False, "Не найдено открытых окон Antigravity IDE."
+        if code == "TIMEOUT":
+            return False, f"Таймаут Accessibility при поиске кнопки «{display_btn}»."
         if code == "PRESS_FAILED":
             return False, f"Кнопка «{display_btn}» найдена, но AXPress не сработал в окне «{target.title}»."
         return False, f"Кнопка «{display_btn}» не найдена в окне «{target.title}»."
@@ -2065,17 +2192,32 @@ function run(argv) {
     return JSON.stringify(state);
 }
 '''
-        rc, out, err = self._run_osascript(
-            jxa, [self.cfg.app_name, target_title or ""], lang="JavaScript", timeout=10
-        )
-        if rc != 0 or not out:
-            log.warning("read_chat_state failed (rc=%s, title=%r): %s", rc, target_title, err or out)
-            return {"ok": False, "reason": "osascript_error"}
-        try:
-            data = json.loads(out)
-        except Exception as exc:
-            log.warning("read_chat_state JSON parse failed (title=%r): %s", target_title, exc)
-            return {"ok": False, "reason": "bad_json"}
+        data: dict[str, Any] | None = None
+        if mac_ax.is_available():
+            try:
+                native_data = mac_ax.read_chat_state(
+                    self.cfg.app_name, target_title or "", timeout_sec=8.0
+                )
+                if native_data.get("reason") != "unavailable" or native_data.get("window_title") == (target_title or ""):
+                    data = native_data
+                if data is not None and data.get("reason") == "timeout":
+                    log.warning("read_chat_state native AX timed out (title=%r)", target_title)
+            except Exception as exc:
+                log.warning("read_chat_state native AX exception (title=%r): %s; falling back to JXA", target_title, exc)
+                data = None
+
+        if data is None:
+            rc, out, err = self._run_osascript(
+                jxa, [self.cfg.app_name, target_title or ""], lang="JavaScript", timeout=10
+            )
+            if rc != 0 or not out:
+                log.warning("read_chat_state failed (rc=%s, title=%r): %s", rc, target_title, err or out)
+                return {"ok": False, "reason": "osascript_error"}
+            try:
+                data = json.loads(out)
+            except Exception as exc:
+                log.warning("read_chat_state JSON parse failed (title=%r): %s", target_title, exc)
+                return {"ok": False, "reason": "bad_json"}
         if data.get("ax_manual_err"):
             log.debug("AXManualAccessibility returned err=%s", data.get("ax_manual_err"))
         self._log_walk_truncation("read_chat_state", data.pop("walk", None))
@@ -2083,7 +2225,8 @@ function run(argv) {
         return data
 
     async def read_chat_state(self, target_title: str | None = None) -> dict[str, Any]:
-        return await asyncio.to_thread(self._read_chat_state_sync, target_title)
+        async with self.gui_lock:
+            return await asyncio.to_thread(self._read_chat_state_sync, target_title)
 
     def read_workspace_last_conversations_sync(self) -> dict[str, str]:
         """Map normalized project folder path -> latest lastConversationId from IDE workspaceStorage."""
@@ -2365,22 +2508,37 @@ function run(argv) {
     return verifySwitch("switched_search");
 }
 '''
-        def _invoke(do_paste_filter: bool) -> tuple[int, str, str]:
-            return self._run_osascript(
+        def _invoke(do_paste_filter: bool) -> tuple[dict[str, Any] | None, str]:
+            if mac_ax.is_available():
+                try:
+                    native_res = mac_ax.switch_to_conversation(
+                        self.cfg.app_name,
+                        target.title,
+                        want_conv,
+                        proj,
+                        do_paste_filter,
+                        timeout_sec=16.0,
+                    )
+                    if native_res.get("error") != "UNAVAILABLE":
+                        return native_res, ""
+                except Exception as exc:
+                    log.warning("switch_to_conversation native AX exception: %s", exc)
+                    return None, str(exc)
+            rc, out, jerr = self._run_osascript(
                 jxa,
                 [self.cfg.app_name, target.title, want_conv, proj, "1" if do_paste_filter else "0"],
                 lang="JavaScript",
                 timeout=20,
             )
+            if rc != 0 or not out:
+                return None, jerr or out or "osascript error"
+            try:
+                return json.loads(out), ""
+            except Exception:
+                return None, out[:160]
 
         # First try without touching clipboard (works for all recent chats).
-        rc, out, jerr = _invoke(False)
-        parsed_res: dict[str, Any] | None = None
-        if rc == 0 and out:
-            try:
-                parsed_res = json.loads(out)
-            except Exception:
-                parsed_res = None
+        parsed_res, err_msg = _invoke(False)
 
         # Retry once with clipboard-paste filtering if the chat wasn't in the initial list.
         if parsed_res and not parsed_res.get("ok") and parsed_res.get("error") == "CONV_NOT_FOUND":
@@ -2391,31 +2549,29 @@ function run(argv) {
                 if self._set_clipboard_text(want_conv):
                     did_modify_clip = True
                     expected_cc = self._get_clipboard_change_count()
-                    rc2, out2, jerr2 = _invoke(True)
-                    if rc2 == 0 and out2:
-                        try:
-                            parsed_res = json.loads(out2)
-                            rc, out, jerr = rc2, out2, jerr2
-                        except Exception:
-                            pass
+                    parsed_res2, err_msg2 = _invoke(True)
+                    if parsed_res2 is not None:
+                        parsed_res, err_msg = parsed_res2, err_msg2
             finally:
                 if did_modify_clip and prev_clip is not None:
                     time.sleep(0.2)
                     self._restore_clipboard_if_unchanged(prev_clip, expected_cc)
 
-        if rc != 0 or not out:
-            return False, jerr or out or "osascript error"
         if parsed_res is None:
-            return False, out[:160]
+            log.warning("switch_to_conversation failed (title=%r, conv=%r): %s", target.title, want_conv, err_msg)
+            return False, err_msg or "osascript error"
         res = parsed_res
         if res.get("ax_manual_err"):
             log.debug("AXManualAccessibility returned err=%s", res.get("ax_manual_err"))
         self._log_walk_truncation("switch_to_conversation", res.get("walk"))
         if not res.get("ok"):
             code = res.get("error")
+            log.warning("switch_to_conversation error=%s (title=%r, conv=%r)", code, target.title, want_conv)
             if code == "SWITCH_NOT_VERIFIED":
                 cur = res.get("current") or "неизвестно"
                 return False, f"Переключение чата не подтверждено (активен: {cur})"
+            if code == "TIMEOUT":
+                return False, "Таймаут Accessibility при переключении чата."
             return False, str(code or "Ошибка переключения чата")
         return True, str(res.get("title") or want_conv)
 
@@ -2500,18 +2656,31 @@ function run(argv) {
     return JSON.stringify({ok: false, error: "PRESS_FAILED", ax_manual_err: axManual.err, walk: stats});
 }
 '''
-        rc, out, jerr = self._run_osascript(
-            jxa,
-            [self.cfg.app_name, label_regex, target.title, "1" if pick_last else "0"],
-            lang="JavaScript",
-            timeout=12,
-        )
-        if rc != 0 or not out:
-            return False, f"Ошибка Accessibility: {jerr or out}"
-        try:
-            res = json.loads(out)
-        except Exception:
-            return False, f"Ошибка ответа Accessibility: {out[:160]}"
+        res: dict[str, Any] | None = None
+        if mac_ax.is_available():
+            try:
+                native_res = mac_ax.press_ide_button(
+                    self.cfg.app_name, label_regex, target.title, pick_last, timeout_sec=10.0
+                )
+                if native_res.get("error") != "UNAVAILABLE":
+                    res = native_res
+            except Exception as exc:
+                log.warning("press_ide_button native AX exception (title=%r): %s", target.title, exc)
+                return False, f"Ошибка Accessibility: {exc}"
+
+        if res is None:
+            rc, out, jerr = self._run_osascript(
+                jxa,
+                [self.cfg.app_name, label_regex, target.title, "1" if pick_last else "0"],
+                lang="JavaScript",
+                timeout=12,
+            )
+            if rc != 0 or not out:
+                return False, f"Ошибка Accessibility: {jerr or out}"
+            try:
+                res = json.loads(out)
+            except Exception:
+                return False, f"Ошибка ответа Accessibility: {out[:160]}"
         if res.get("ax_manual_err"):
             log.debug("AXManualAccessibility returned err=%s", res.get("ax_manual_err"))
         self._log_walk_truncation("press_ide_button", res.get("walk"))
@@ -2522,6 +2691,8 @@ function run(argv) {
             return False, f"{self.cfg.app_name} не запущен."
         if code == "NO_WINDOWS":
             return False, "Не найдено открытых окон Antigravity IDE."
+        if code == "TIMEOUT":
+            return False, f"Таймаут Accessibility при поиске кнопки «{display_name}»."
         if code == "NOT_FOUND":
             return False, f"Кнопка «{display_name}» не найдена в окне «{target.title}»."
         return False, f"Не удалось нажать «{display_name}»: {code}"
@@ -2721,18 +2892,31 @@ function run(argv) {
     return JSON.stringify({ok: true, selected: chosen.label, ax_manual_err: axManual.err, walk: after.walk});
 }
 '''
-        rc, out, jerr = self._run_osascript(
-            jxa,
-            [self.cfg.app_name, popup_regex, select_label or "", target.title],
-            lang="JavaScript",
-            timeout=15,
-        )
-        if rc != 0 or not out:
-            return False, f"Ошибка Accessibility: {jerr or out}"
-        try:
-            res = json.loads(out)
-        except Exception:
-            return False, f"Ошибка ответа: {out[:160]}"
+        res: dict[str, Any] | None = None
+        if mac_ax.is_available():
+            try:
+                native_res = mac_ax.popup_interact(
+                    self.cfg.app_name, popup_regex, select_label or "", target.title, timeout_sec=12.0
+                )
+                if native_res.get("error") != "UNAVAILABLE":
+                    res = native_res
+            except Exception as exc:
+                log.warning("popup_interact native AX exception (title=%r): %s", target.title, exc)
+                return False, f"Ошибка Accessibility: {exc}"
+
+        if res is None:
+            rc, out, jerr = self._run_osascript(
+                jxa,
+                [self.cfg.app_name, popup_regex, select_label or "", target.title],
+                lang="JavaScript",
+                timeout=15,
+            )
+            if rc != 0 or not out:
+                return False, f"Ошибка Accessibility: {jerr or out}"
+            try:
+                res = json.loads(out)
+            except Exception:
+                return False, f"Ошибка ответа: {out[:160]}"
         if res.get("ax_manual_err"):
             log.debug("AXManualAccessibility returned err=%s", res.get("ax_manual_err"))
         self._log_walk_truncation("popup_interact", res.get("walk"))
@@ -2740,6 +2924,8 @@ function run(argv) {
             code = res.get("error")
             if code == "AMBIGUOUS_OPTION":
                 return False, f"Неоднозначный выбор: {', '.join(res.get('matches') or [])}"
+            if code == "TIMEOUT":
+                return False, "Таймаут Accessibility при работе с меню IDE."
             return False, str(code or "Ошибка")
         if select_label is None:
             return True, list(res.get("items") or [])

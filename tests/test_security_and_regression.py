@@ -9,7 +9,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.methods import ReopenForumTopic, SendMessage
@@ -21,6 +21,7 @@ import formatting
 import handlers
 import hook_server
 import ide_controller
+import mac_ax
 import realtime_sync
 import state as state_mod
 import watcher as watcher_mod
@@ -223,6 +224,170 @@ class IdeControllerAndSyncTests(unittest.TestCase):
             t.start()
             t.join(timeout=2)
             self.assertFalse(t.is_alive())
+
+    def test_mac_ax_bucket_set_and_cf_bag_cleanup(self) -> None:
+        released: list[int] = []
+        objc_released: list[int] = []
+
+        class FakeCF:
+            def CFRetain(self, ptr: int) -> int:
+                return ptr + 100
+
+            def CFRelease(self, ptr: int) -> None:
+                released.append(ptr)
+
+        class FakeAX:
+            def cf_hash(self, _ptr: int) -> int:
+                return 7  # force hash collision
+
+            def is_same_element(self, a: int, b: int) -> bool:
+                return (a % 10) == (b % 10)
+
+        s = mac_ax._ElementBucketSet(FakeAX())
+        s.add(11)
+        s.add(21)  # equal to 11
+        s.add(12)  # same hash bucket, distinct element
+        self.assertIn(31, s)
+        self.assertIn(42, s)
+        self.assertNotIn(43, s)
+        s.pop(11)
+        self.assertNotIn(31, s)
+        self.assertIn(12, s)
+
+        with self.assertRaises(RuntimeError):
+            with mac_ax._CFBag(FakeCF(), objc_released.append) as bag:
+                bag.own(1)
+                self.assertEqual(bag.retain(2), 102)
+                bag.own_objc(5)
+                raise RuntimeError("boom")
+        self.assertEqual(released, [102, 1])
+        self.assertEqual(objc_released, [5])
+
+    def test_ide_controller_native_ax_integration_and_no_double_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = config_mod.Config(
+                bot_token="123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                runtime_dir=root / "rt",
+                inbox_dir=root / "rt/inbox",
+                state_file=root / "rt/state.json",
+            )
+            ide = ide_controller.IDEController(cfg)
+
+            # paste_submit TIMEOUT returns clear Russian error and never falls back to JXA
+            with (
+                patch.object(mac_ax, "is_available", return_value=True),
+                patch.object(
+                    mac_ax,
+                    "paste_submit",
+                    return_value={"ok": False, "error": "TIMEOUT", "walk": {"visited": 100, "truncated": True, "reason": "timeout"}},
+                ) as mock_native,
+                patch.object(ide, "_run_osascript") as mock_osa,
+            ):
+                ok, msg = ide._run_paste_submit_jxa("Proj", "cmd+l", True, True, "ctrl+enter", True)
+                self.assertFalse(ok)
+                self.assertIn("Таймаут", msg)
+                mock_native.assert_called_once()
+                mock_osa.assert_not_called()
+
+            # Mutating exception in native AX never double-executes via JXA
+            with (
+                patch.object(mac_ax, "is_available", return_value=True),
+                patch.object(mac_ax, "paste_submit", side_effect=RuntimeError("boom")),
+                patch.object(ide, "_run_osascript") as mock_osa,
+            ):
+                ok, msg = ide._run_paste_submit_jxa("Proj", "cmd+l", True, True, "ctrl+enter", True)
+                self.assertFalse(ok)
+                self.assertIn("boom", msg)
+                mock_osa.assert_not_called()
+
+            # list_windows TIMEOUT falls through to System Events AppleScript, skipping slow JXA
+            with (
+                patch.object(mac_ax, "is_available", return_value=True),
+                patch.object(mac_ax, "list_windows", return_value={"ok": False, "error": "TIMEOUT"}),
+                patch.object(ide, "_run_osascript", return_value=(0, "Proj\n", "")) as mock_osa,
+            ):
+                wins, ok = ide.list_windows_checked_sync()
+                self.assertTrue(ok)
+                self.assertEqual([w.title for w in wins], ["Proj"])
+                mock_osa.assert_called_once()
+                self.assertEqual(mock_osa.call_args.kwargs.get("strip"), False)
+
+            # read_chat_state with native window not found does NOT retry via JXA
+            with (
+                patch.object(mac_ax, "is_available", return_value=True),
+                patch.object(
+                    mac_ax,
+                    "read_chat_state",
+                    return_value={"ok": False, "window_title": "Missing", "reason": "unavailable"},
+                ),
+                patch.object(ide, "_run_osascript") as mock_osa,
+            ):
+                st = ide._read_chat_state_sync("Missing")
+                self.assertFalse(st["ok"])
+                self.assertEqual(st["reason"], "unavailable")
+                mock_osa.assert_not_called()
+
+            # read_chat_state when mac_ax is unavailable falls back to JXA
+            with (
+                patch.object(mac_ax, "is_available", return_value=False),
+                patch.object(
+                    ide,
+                    "_run_osascript",
+                    return_value=(0, json.dumps({"ok": True, "conversation": "Chat"}), ""),
+                ) as mock_osa,
+            ):
+                st = ide._read_chat_state_sync("Proj")
+                self.assertTrue(st["ok"])
+                self.assertEqual(st["conversation"], "Chat")
+                mock_osa.assert_called_once()
+
+    def test_ide_controller_serializes_list_windows_and_read_chat_state(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = config_mod.Config(
+                    bot_token="123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    runtime_dir=root / "rt",
+                    inbox_dir=root / "rt/inbox",
+                    state_file=root / "rt/state.json",
+                )
+                ide = ide_controller.IDEController(cfg)
+                order: list[str] = []
+
+                def fake_list() -> tuple[list[ide_controller.IDEWindow], bool]:
+                    order.append("list_start")
+                    import time as _t
+
+                    _t.sleep(0.05)
+                    order.append("list_end")
+                    return [], True
+
+                def fake_state(_title: str | None) -> dict[str, object]:
+                    order.append("state_start")
+                    import time as _t
+
+                    _t.sleep(0.05)
+                    order.append("state_end")
+                    return {"ok": True}
+
+                with (
+                    patch.object(ide, "list_windows_checked_sync", side_effect=fake_list),
+                    patch.object(ide, "_read_chat_state_sync", side_effect=fake_state),
+                ):
+                    await asyncio.gather(
+                        ide.list_windows_checked(),
+                        ide.read_chat_state("Proj"),
+                    )
+                self.assertIn(
+                    order,
+                    [
+                        ["list_start", "list_end", "state_start", "state_end"],
+                        ["state_start", "state_end", "list_start", "list_end"],
+                    ],
+                )
+
+        asyncio.run(_run())
 
 
 class HandlersAndBotTests(unittest.IsolatedAsyncioTestCase):
