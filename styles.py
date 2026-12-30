@@ -1,9 +1,21 @@
 from __future__ import annotations
 
+import re
 import zlib
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Iterable
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+_CONTROL_DROP_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
+_CONTROL_SPACE_RE = re.compile(r"[\t\n\r]+")
+
+
+def _sanitize_topic_text(text: str) -> str:
+    s = _ANSI_ESCAPE_RE.sub("", text or "")
+    s = _CONTROL_DROP_RE.sub("", s)
+    s = _CONTROL_SPACE_RE.sub(" ", s)
+    return " ".join(s.split()).strip()
 
 
 @dataclass(frozen=True)
@@ -220,11 +232,12 @@ def format_window_topic_name(
     project_name: str | None,
     style: WindowStyle | None,
 ) -> str:
-    if project_name:
-        base = project_name
+    proj_clean = _sanitize_topic_text(project_name) if project_name else ""
+    if proj_clean:
+        base = proj_clean
         prefix = f"{style.color_emoji} " if style else "📁 "
     else:
-        base = title or "Antigravity IDE"
+        base = _sanitize_topic_text(title or "") or "Antigravity IDE"
         prefix = f"{style.color_emoji} 🪟 " if style else "🪟 "
     return f"{prefix}{base}"[:128]
 
@@ -233,7 +246,7 @@ def format_chat_topic_name(
     title: str | None,
     style: WindowStyle | None = None,
 ) -> str:
-    clean = " ".join((title or "").split()).strip() or "Новый чат"
+    clean = _sanitize_topic_text(title or "") or "Новый чат"
     if style:
         return f"{style.color_emoji} 💬 {clean}"[:128]
     return f"💬 {clean}"[:128]
@@ -244,8 +257,8 @@ def format_subagent_topic_name(
     window_label: str = "",
     style: WindowStyle | None = None,
 ) -> str:
-    role_clean = (role or "Subagent").strip() or "Subagent"
-    wl_clean = (window_label or "").strip()
+    role_clean = _sanitize_topic_text(role or "") or "Subagent"
+    wl_clean = _sanitize_topic_text(window_label or "")
     if style:
         if wl_clean:
             return f"{style.color_emoji} 🤖 {role_clean} · {wl_clean}"[:128]

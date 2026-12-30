@@ -10,6 +10,21 @@ from dotenv import load_dotenv
 log = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent
 TOKEN_RE = re.compile(r"^\d{6,}:[A-Za-z0-9_-]{30,}$")
+SENSITIVE_ENV_VARS: tuple[str, ...] = (
+    "TELEGRAM_BOT_TOKEN",
+    "HOOK_SERVER_TOKEN",
+    "ALLOWED_USER_IDS",
+    "FORUM_CHAT_ID",
+)
+MIN_HOOK_TOKEN_LENGTH = 16
+
+
+def sanitize_subprocess_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of env without bridge secrets for child processes."""
+    env = dict(os.environ if base is None else base)
+    for key in SENSITIVE_ENV_VARS:
+        env.pop(key, None)
+    return env
 
 
 def _expand(value: str) -> Path:
@@ -128,6 +143,7 @@ class Config:
     hook_server_host: str = "127.0.0.1"
     hook_server_port: int = 8765
     hook_server_token: str = ""
+    hook_server_socket: str = ""
     runtime_dir: Path = field(default_factory=lambda: BASE_DIR / "runtime")
     inbox_dir: Path = field(default_factory=lambda: BASE_DIR / "runtime" / "inbox")
     state_file: Path = field(default_factory=lambda: BASE_DIR / "runtime" / "state.json")
@@ -204,10 +220,16 @@ def load_config(env_path: Path | None = None) -> Config:
         hook_server_host=os.getenv("HOOK_SERVER_HOST", "127.0.0.1").strip() or "127.0.0.1",
         hook_server_port=_parse_int("HOOK_SERVER_PORT", os.getenv("HOOK_SERVER_PORT"), 8765, minimum=1, maximum=65535),
         hook_server_token=os.getenv("HOOK_SERVER_TOKEN", "").strip(),
+        hook_server_socket=os.getenv("HOOK_SERVER_SOCKET", "").strip(),
         runtime_dir=runtime_dir,
         inbox_dir=inbox_dir,
         state_file=state_file,
     )
+    if cfg.hook_server_token and len(cfg.hook_server_token) < MIN_HOOK_TOKEN_LENGTH:
+        log.warning(
+            "HOOK_SERVER_TOKEN is shorter than %d characters; consider using a stronger secret",
+            MIN_HOOK_TOKEN_LENGTH,
+        )
     cfg.ensure_dirs()
     return cfg
 

@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sqlite3
 import subprocess
 import time
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from config import Config
+from config import Config, sanitize_subprocess_env
 from formatting import is_image_path
 import mac_ax
 
@@ -114,11 +115,38 @@ function isExcludedBundleId(bidLow) {
     return false;
 }
 
+function isValidAppBundle(app) {
+    try {
+        var url = app.bundleURL;
+        if (!url || url.isNil()) return false;
+        var bPath = unwrapNSString(url.path);
+        if (!bPath || bPath.slice(-4) !== ".app") return false;
+        var fm = $.NSFileManager.defaultManager;
+        var isDir = Ref();
+        if (!fm.fileExistsAtPathIsDirectory($(bPath), isDir) || !isDir[0]) return false;
+        var execUrl = app.executableURL;
+        if (execUrl && !execUrl.isNil()) {
+            var ePath = unwrapNSString(execUrl.path);
+            if (!ePath || !fm.isExecutableFileAtPath($(ePath))) return false;
+            var bReal = unwrapNSString($(bPath).stringByResolvingSymlinksInPath);
+            var eReal = unwrapNSString($(ePath).stringByResolvingSymlinksInPath);
+            var prefix = bReal.slice(-1) === "/" ? bReal : (bReal + "/");
+            if (eReal.indexOf(prefix) !== 0) return false;
+        }
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
+
 function findRunningApp(appName) {
     var apps = $.NSWorkspace.sharedWorkspace.runningApplications;
-    var want = String(appName || "");
+    var want = String(appName || "").trim();
     var low = want.toLowerCase();
-    var fallback = null;
+    var isDefaultApp = (!want || low === "antigravity ide");
+    var exactBidMatch = null;
+    var exactNameMatch = null;
+    var ciNameMatch = null;
     for (var i = 0; i < apps.count; i++) {
         var app = apps.objectAtIndex(i);
         try {
@@ -128,16 +156,18 @@ function findRunningApp(appName) {
         var bid = unwrapNSString(app.bundleIdentifier);
         var bidLow = bid.toLowerCase();
         if (isExcludedBundleId(bidLow)) continue;
-        if (bidLow === "com.google.antigravity-ide") return app;
-        if (want && nm === want) return app;
-        if (!fallback && (
-            (low && nm.toLowerCase() === low) ||
-            bidLow.indexOf("antigravity-ide") !== -1
-        )) {
-            fallback = app;
+        if (!isValidAppBundle(app)) continue;
+        if (isDefaultApp && bidLow === "com.google.antigravity-ide" && !exactBidMatch) {
+            exactBidMatch = app;
+        }
+        if (want && nm === want && !exactNameMatch) {
+            exactNameMatch = app;
+        } else if (low && nm.toLowerCase() === low && !ciNameMatch) {
+            ciNameMatch = app;
         }
     }
-    return fallback;
+    if (isDefaultApp) return exactBidMatch || exactNameMatch || ciNameMatch;
+    return exactNameMatch || ciNameMatch;
 }
 
 function getFrontApp() {
@@ -186,7 +216,7 @@ function walkAX(root, opts, visitor) {
     var truncated = false;
     var reason = "";
     var ancestors = [];
-    var ancestorBuckets = {};
+    var ancestorBuckets = Object.create(null);
 
     function hasAncestor(el) {
         var h = "";
@@ -323,6 +353,8 @@ function findAXWindowDirect(root, wantTitle) {
     var stdCount = 0;
     var firstStd = null;
     var mainStd = null;
+    var matchedStd = null;
+    var matchedIsMain = false;
     if (wins && wins.count > 0) {
         for (var w = 0; w < wins.count; w++) {
             var cand = wins.objectAtIndex(w);
@@ -332,16 +364,20 @@ function findAXWindowDirect(root, wantTitle) {
             var isMain = getBool(cand, "AXMain") === true;
             if (!firstStd) firstStd = cand;
             if (!mainStd && isMain) mainStd = cand;
-            if (wantTitle && ct === wantTitle) {
-                return {
-                    win: cand,
-                    title: wantTitle,
-                    minimized: getBool(cand, "AXMinimized") === true,
-                    isMain: isMain,
-                    winCount: stdCount,
-                    source: "AXWindows"
-                };
+            if (!matchedStd && wantTitle && ct === wantTitle) {
+                matchedStd = cand;
+                matchedIsMain = isMain;
             }
+        }
+        if (matchedStd) {
+            return {
+                win: matchedStd,
+                title: wantTitle,
+                minimized: getBool(matchedStd, "AXMinimized") === true,
+                isMain: matchedIsMain,
+                winCount: stdCount,
+                source: "AXWindows"
+            };
         }
         if (!wantTitle && (mainStd || firstStd)) {
             var chosen = mainStd || firstStd;
@@ -396,6 +432,7 @@ function ensureTargetWindow(root, app, pid, wantTitle, allowMenuSwitch, makeKey)
         if (res.minimized) {
             unminimizeAndRaise(res.win);
             res.minimized = getBool(res.win, "AXMinimized") === true;
+            res.isMain = getBool(res.win, "AXMain") === true;
         } else if (res.winCount > 1 && !res.isMain) {
             try { $.AXUIElementSetAttributeValue(res.win, $("AXMain"), $(true)); } catch (e) {}
             try { $.AXUIElementPerformAction(res.win, $("AXRaise")); } catch (e) {}
@@ -688,6 +725,10 @@ def _looks_like_filename(part: str) -> bool:
     return False
 
 
+_SAFE_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_PROJECT_MAP_TTL_SEC = 5.0
+
+
 def _resolve_project_from_title(
     title: str, default_app_name: str, project_map: dict[str, str]
 ) -> tuple[str | None, str | None]:
@@ -701,10 +742,19 @@ def _resolve_project_from_title(
     if not parts:
         return None, None
     # 1. Exact match in known project_map (folders from storage.json & PROJECTS_ROOTS)
+    matched_paths: list[tuple[str, str]] = []
+    seen_paths: set[str] = set()
     for part in parts:
         p = project_map.get(part.lower())
         if p:
-            return Path(p).name, p
+            norm = str(_safe_resolve_path(p) or p)
+            if norm not in seen_paths:
+                seen_paths.add(norm)
+                matched_paths.append((Path(p).name, p))
+    if len(matched_paths) == 1:
+        return matched_paths[0]
+    if len(matched_paths) > 1:
+        return None, None
     # 2. Prefer part that does not look like a known file when multiple parts exist
     if len(parts) >= 2:
         non_files = [p for p in parts if not _looks_like_filename(p)]
@@ -721,6 +771,10 @@ class IDEController:
         self.cfg = cfg
         self.gui_lock = asyncio.Lock()
         self.last_list_ok: bool = False
+        self._project_map_cache: tuple[tuple[int, int] | None, float, dict[str, str]] | None = None
+        self._ws_conv_cache: dict[
+            str, tuple[tuple[int, int, int, int, int, int], str | None, int, str]
+        ] = {}
 
     def _run_osascript(
         self,
@@ -730,6 +784,7 @@ class IDEController:
         timeout: int = 12,
         *,
         strip: bool = True,
+        input_text: str | None = None,
     ) -> tuple[int, str, str]:
         cmd = ["osascript"]
         if lang.lower() == "javascript":
@@ -741,11 +796,13 @@ class IDEController:
         try:
             proc = subprocess.run(
                 cmd,
+                input=input_text,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout,
+                env=sanitize_subprocess_env(),
             )
             out = proc.stdout.strip() if strip else proc.stdout
             return proc.returncode, out, proc.stderr.strip()
@@ -766,8 +823,7 @@ class IDEController:
     def _allowed_fs_roots(self) -> list[Path]:
         roots: list[Path] = []
         seen: set[str] = set()
-        candidates = [*self.cfg.projects_roots, self.cfg.browser_default_dir]
-        for cand in candidates:
+        for cand in self.cfg.projects_roots:
             resolved = _safe_resolve_path(cand)
             if resolved is None:
                 continue
@@ -797,8 +853,21 @@ class IDEController:
         except OSError:
             return False
 
+    def _storage_sig(self) -> tuple[int, int] | None:
+        try:
+            st = self.cfg.storage_json.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
     def _known_project_map(self) -> dict[str, str]:
         """Map lowercase folder basename -> full path, preferring active windows and omitting collisions."""
+        sig = self._storage_sig()
+        now = time.monotonic()
+        cached = self._project_map_cache
+        if cached is not None and cached[0] == sig and (now - cached[1]) < _PROJECT_MAP_TTL_SEC:
+            return dict(cached[2])
+
         mapping: dict[str, str] = {}
         storage = self._load_storage()
 
@@ -854,7 +923,8 @@ class IDEController:
             except OSError:
                 pass
         apply_tier(tier3)
-        return mapping
+        self._project_map_cache = (sig, now, mapping)
+        return dict(mapping)
 
     def _submit_flags_mask(self, submit_key: str | None) -> int:
         skey = (submit_key or self.cfg.submit_key or "ctrl+enter").strip().lower()
@@ -887,7 +957,7 @@ function run(argv) {
     var active = isAppActive(app);
     var root = $.AXUIElementCreateApplication(pid);
 
-    var byTitle = {};
+    var byTitle = Object.create(null);
     var order = [];
     function add(title, minimized, isFront) {
         var t = String(title || "").trim();
@@ -983,21 +1053,58 @@ function run(argv) {
         # Fallback to System Events if JXA failed OR returned invalid JSON
         if not list_ok:
             script = r'''
+on escapeJsonStr(s)
+    set t to s as text
+    set oldTID to AppleScript's text item delimiters
+    try
+        set AppleScript's text item delimiters to "\\"
+        set parts to text items of t
+        set AppleScript's text item delimiters to "\\\\"
+        set t to parts as text
+        set AppleScript's text item delimiters to "\""
+        set parts to text items of t
+        set AppleScript's text item delimiters to "\\\""
+        set t to parts as text
+        set AppleScript's text item delimiters to (ASCII character 13)
+        set parts to text items of t
+        set AppleScript's text item delimiters to "\\r"
+        set t to parts as text
+        set AppleScript's text item delimiters to (ASCII character 10)
+        set parts to text items of t
+        set AppleScript's text item delimiters to "\\n"
+        set t to parts as text
+        set AppleScript's text item delimiters to (ASCII character 9)
+        set parts to text items of t
+        set AppleScript's text item delimiters to "\\t"
+        set t to parts as text
+        set AppleScript's text item delimiters to (ASCII character 30)
+        set parts to text items of t
+        set AppleScript's text item delimiters to "\\u001e"
+        set t to parts as text
+        set AppleScript's text item delimiters to oldTID
+    on error errMsg
+        set AppleScript's text item delimiters to oldTID
+        error errMsg
+    end try
+    return "\"" & t & "\""
+end escapeJsonStr
+
 on run argv
     set appName to item 1 of argv
-    set sep to ASCII character 30
     tell application "System Events"
         if not (exists process appName) then
             return "[]"
         end if
         tell process appName
             set winNames to name of every window
-            set out to ""
+            set out to "["
+            set idx to 0
             repeat with wName in winNames
-                if out is not "" then set out to out & sep
-                set out to out & (wName as text)
+                set idx to idx + 1
+                if idx > 1 then set out to out & ","
+                set out to out & my escapeJsonStr(wName)
             end repeat
-            return out
+            return out & "]"
         end tell
     end tell
 end run
@@ -1005,11 +1112,20 @@ end run
             rc2, out2, err2 = self._run_osascript(script, [self.cfg.app_name], strip=False)
             if rc2 == 0:
                 cleaned = out2[:-1] if out2.endswith("\n") else out2
-                if cleaned == "[]" or cleaned == "":
-                    list_ok = True
+                list_ok = True
+                if cleaned == "":
+                    pass
                 else:
-                    list_ok = True
-                    for raw_title in cleaned.split("\x1e"):
+                    parsed_titles: list[str] | None = None
+                    if cleaned.startswith("[") and cleaned.endswith("]"):
+                        try:
+                            obj = json.loads(cleaned, strict=False)
+                            if isinstance(obj, list) and all(isinstance(x, str) for x in obj):
+                                parsed_titles = obj
+                        except Exception:
+                            parsed_titles = None
+                    titles_iter = parsed_titles if parsed_titles is not None else cleaned.split("\x1e")
+                    for raw_title in titles_iter:
                         title = raw_title.strip()
                         if title:
                             raw_items.append({"title": title, "minimized": False, "is_front": False})
@@ -1091,24 +1207,42 @@ end run
             target_proj_name, target_proj_path = _resolve_project_from_title(
                 want_title, self.cfg.app_name, proj_map
             )
+            known_names = {
+                w.project_name.lower()
+                for w in windows
+                if w.project_name and w.project_name.lower() not in proj_collisions
+            }
+            if target_proj_name and target_proj_name.lower() in proj_collisions:
+                return None
             if not target_proj_name:
                 # Handle dot-folder names present on open windows even when project_path is unknown
-                known_names = {w.project_name.lower() for w in windows if w.project_name}
+                matched_names: list[str] = []
+                seen_names: set[str] = set()
                 for part in _split_title_parts(want_title, self.cfg.app_name):
-                    if part.lower() in known_names:
-                        target_proj_name = part
-                        break
-            else:
-                known_names = {w.project_name.lower() for w in windows if w.project_name}
-                if target_proj_name.lower() not in known_names:
-                    for part in _split_title_parts(want_title, self.cfg.app_name):
-                        if part.lower() in known_names and not _looks_like_filename(part):
-                            target_proj_name = part
-                            break
-                        if part.lower() in known_names:
-                            # Exact match on a dot-folder project name (e.g. "next.js — page.tsx")
-                            target_proj_name = part
-                            break
+                    plow = part.lower()
+                    if plow in proj_collisions:
+                        return None
+                    if plow in known_names and plow not in seen_names:
+                        seen_names.add(plow)
+                        matched_names.append(part)
+                if len(matched_names) == 1:
+                    target_proj_name = matched_names[0]
+                elif len(matched_names) > 1:
+                    return None
+            elif target_proj_name.lower() not in known_names:
+                matched_names = []
+                seen_names = set()
+                for part in _split_title_parts(want_title, self.cfg.app_name):
+                    plow = part.lower()
+                    if plow in proj_collisions:
+                        return None
+                    if plow in known_names and plow not in seen_names:
+                        seen_names.add(plow)
+                        matched_names.append(part)
+                if len(matched_names) == 1:
+                    target_proj_name = matched_names[0]
+                elif len(matched_names) > 1:
+                    return None
 
             candidates: list[IDEWindow] = []
             if target_proj_path:
@@ -1129,7 +1263,17 @@ end run
                     for w in candidates:
                         if w.index == target_index:
                             return w
-                return candidates[0]
+                if len(candidates) == 1:
+                    return candidates[0]
+                if target_proj_path:
+                    distinct_paths = {
+                        str(_safe_resolve_path(w.project_path) or w.project_path)
+                        for w in candidates
+                        if w.project_path
+                    }
+                    if len(distinct_paths) == 1:
+                        return candidates[0]
+                return None
 
             # Explicit target_title matched no window: never fall back blindly.
             return None
@@ -1224,6 +1368,7 @@ function run(argv) {
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
+                env=sanitize_subprocess_env(),
             )
             return True, "Открываю новое окно Antigravity IDE…"
         except Exception as exc:
@@ -1255,6 +1400,7 @@ function run(argv) {
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
+                env=sanitize_subprocess_env(),
             )
             mode = "в новом окне" if new_window else "в текущем окне"
             return True, f"Открываю {p.name} ({p}) {mode}…"
@@ -1344,10 +1490,23 @@ function run(argv) {
         return await asyncio.to_thread(self.browse_dir, directory, limit)
 
     def _get_clipboard_snapshot(self) -> tuple[str | None, int | None]:
-        """Return (plain_text_or_None, change_count) from NSPasteboard via JSON.
+        """Return (plain_text_or_None, change_count) from NSPasteboard.
 
-        Skips restoring non-text/rich pasteboards (RTF, HTML, PDF, images, file URLs, etc.).
+        Prefers in-process NSPasteboard (zero subprocess spawns) and skips restoring
+        concealed/transient/auto-generated or non-text/rich pasteboards.
         """
+        if mac_ax.is_available():
+            try:
+                snap = mac_ax.clipboard_get_snapshot()
+                if snap.get("ok"):
+                    cc = snap.get("change_count")
+                    cc_int = int(cc) if isinstance(cc, (int, float)) else None
+                    if snap.get("restorable") and isinstance(snap.get("text"), str):
+                        return snap["text"], cc_int
+                    return None, cc_int
+            except Exception as exc:
+                log.debug("in-process clipboard_get_snapshot failed: %s", exc)
+
         jxa = r'''
 ObjC.import("AppKit");
 var pb = $.NSPasteboard.generalPasteboard;
@@ -1356,11 +1515,20 @@ var types = pb.types;
 if (!types || types.count === 0) {
     return JSON.stringify({restorable: false, text: null, changeCount: cc});
 }
+var blockedTypes = Object.create(null);
+blockedTypes["org.nspasteboard.concealedtype"] = true;
+blockedTypes["org.nspasteboard.transienttype"] = true;
+blockedTypes["org.nspasteboard.autogeneratedtype"] = true;
+blockedTypes["de.petermaurer.transientpasteboardtype"] = true;
 var hasText = false;
 var hasRichOrBinary = false;
 for (var i = 0; i < types.count; i++) {
     var t = ObjC.unwrap(types.objectAtIndex(i));
     t = t ? String(t) : "";
+    if (blockedTypes[t.toLowerCase()]) {
+        hasRichOrBinary = true;
+        break;
+    }
     if (t === "public.utf8-plain-text" || t === "NSStringPboardType") {
         hasText = true;
     }
@@ -1401,6 +1569,14 @@ return JSON.stringify({restorable: true, text: text, changeCount: cc});
         return text
 
     def _get_clipboard_change_count(self) -> int | None:
+        if mac_ax.is_available():
+            try:
+                cc = mac_ax.clipboard_get_change_count()
+                if cc is not None:
+                    return int(cc)
+            except Exception as exc:
+                log.debug("in-process clipboard_get_change_count failed: %s", exc)
+
         jxa = r'''
 ObjC.import("AppKit");
 return JSON.stringify({changeCount: Number($.NSPasteboard.generalPasteboard.changeCount)});
@@ -1418,21 +1594,34 @@ return JSON.stringify({changeCount: Number($.NSPasteboard.generalPasteboard.chan
         if expected_change_count is None:
             log.debug("Skipping clipboard restore: missing expected changeCount")
             return False
+        if mac_ax.is_available():
+            try:
+                return bool(mac_ax.clipboard_restore_if_unchanged(prev_clip, expected_change_count))
+            except Exception as exc:
+                log.debug("in-process clipboard_restore_if_unchanged failed: %s", exc)
+        # Pass prev_clip over stdin so secrets never appear in osascript argv / process table.
         jxa = r'''
 ObjC.import("AppKit");
+ObjC.import("Foundation");
 function run(argv) {
-    var text = argv[0];
-    var expected = Number(argv[1]);
+    var expected = Number(argv[0]);
     var pb = $.NSPasteboard.generalPasteboard;
     var cur = Number(pb.changeCount);
     if (cur !== expected) return JSON.stringify({status: "changed", current: cur});
+    var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+    var nsText = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+    if (!nsText || nsText.isNil()) return JSON.stringify({status: "fail"});
     pb.clearContents;
-    var ok = pb.setStringForType($(text), $.NSPasteboardTypeString);
+    var ok = pb.setStringForType(nsText, $.NSPasteboardTypeString);
     return JSON.stringify({status: ok ? "ok" : "fail"});
 }
 '''
         rc, out, err = self._run_osascript(
-            jxa, [prev_clip, str(expected_change_count)], lang="JavaScript", timeout=4
+            jxa,
+            [str(expected_change_count)],
+            lang="JavaScript",
+            timeout=4,
+            input_text=prev_clip,
         )
         if rc != 0 or not out:
             log.debug("restore_clipboard_if_unchanged failed (rc=%s): %s", rc, err)
@@ -1450,19 +1639,37 @@ function run(argv) {
             return False
         return res.get("status") == "ok"
 
-    def _set_clipboard_text(self, text: str) -> bool:
+    def _set_clipboard_text_with_cc(self, text: str) -> tuple[bool, int | None]:
+        if mac_ax.is_available():
+            try:
+                cc = mac_ax.clipboard_set_text(text)
+                if cc is not None:
+                    return True, int(cc)
+            except Exception as exc:
+                log.debug("in-process clipboard_set_text failed: %s", exc)
         try:
-            proc = subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=4)
-            return proc.returncode == 0
+            proc = subprocess.run(
+                ["pbcopy"],
+                input=text.encode("utf-8"),
+                timeout=4,
+                env=sanitize_subprocess_env(),
+            )
+            if proc.returncode != 0:
+                return False, None
+            return True, self._get_clipboard_change_count()
         except Exception as exc:
             log.warning("pbcopy failed: %s", exc)
-            return False
+            return False, None
 
-    def _set_clipboard_file_sync(self, file_path: Path) -> bool:
+    def _set_clipboard_text(self, text: str) -> bool:
+        ok, _ = self._set_clipboard_text_with_cc(text)
+        return ok
+
+    def _set_clipboard_file_with_cc(self, file_path: Path) -> tuple[bool, int | None]:
         """Put a file (and image representation for images) on macOS NSPasteboard via JXA."""
         if not file_path.exists() or not file_path.is_file():
             log.warning("set_clipboard_file: file does not exist: %s", file_path)
-            return False
+            return False, None
         as_image = "1" if is_image_path(file_path) else "0"
         jxa = r'''
 ObjC.import("AppKit");
@@ -1490,14 +1697,29 @@ function run(argv) {
         var single = $.NSArray.arrayWithObject(url);
         ok = pb.writeObjects(single);
     }
-    return ok ? "OK" : "FAIL";
+    return JSON.stringify({ok: Boolean(ok), changeCount: Number(pb.changeCount)});
 }
 '''
         rc, out, err = self._run_osascript(jxa, [str(file_path), as_image], lang="JavaScript", timeout=10)
-        if rc != 0 or out != "OK":
+        if rc != 0 or not out:
             log.warning("set_clipboard_file failed (rc=%s, out=%s, err=%s)", rc, out, err)
-            return False
-        return True
+            return False, None
+        try:
+            data = json.loads(out)
+        except Exception:
+            if out == "OK":
+                return True, self._get_clipboard_change_count()
+            log.warning("set_clipboard_file bad output: %s", out[:120])
+            return False, None
+        if not data.get("ok"):
+            log.warning("set_clipboard_file failed (rc=%s, out=%s, err=%s)", rc, out, err)
+            return False, None
+        cc = data.get("changeCount")
+        return True, (int(cc) if isinstance(cc, (int, float)) else None)
+
+    def _set_clipboard_file_sync(self, file_path: Path) -> bool:
+        ok, _ = self._set_clipboard_file_with_cc(file_path)
+        return ok
 
     def _run_paste_submit_jxa(
         self,
@@ -1507,6 +1729,7 @@ function run(argv) {
         submit: bool,
         submit_key: str | None,
         verify_text_change: bool,
+        expected_cc: int | None = None,
     ) -> tuple[bool, str]:
         """Background-safe paste/submit directly into the target IDE window via AX + CGEventPostToPid.
 
@@ -1524,6 +1747,9 @@ function run(argv) {
     var doSubmit = argv[4] === "1";
     var submitFlags = Number(argv[5] || "0");
     var verifyChange = argv[6] === "1";
+    var expectedCcRaw = argv[7] || "";
+    var hasExpectedCc = expectedCcRaw !== "";
+    var expectedCc = hasExpectedCc ? Number(expectedCcRaw) : NaN;
 
     var app = findRunningApp(appName);
     if (!app) return JSON.stringify({ok: false, error: "NOT_RUNNING"});
@@ -1540,11 +1766,29 @@ function run(argv) {
 
     var ensureKey = function() {
         var ctx2 = ensureTargetWindow(root, app, pid, winTitle, true, true);
-        if (ctx2.info) {
-            win = ctx2.info.win;
-            ctx.info = ctx2.info;
-        }
+        if (!ctx2.info) return false;
+        win = ctx2.info.win;
+        ctx.info = ctx2.info;
         delay(0.12);
+        if (ctx2.info.winCount > 1) {
+            ctx2.info.isMain = getBool(win, "AXMain") === true;
+            if (!ctx2.info.isMain) return false;
+        }
+        return true;
+    };
+
+    var isTargetMain = function() {
+        if (!ctx.info) return false;
+        if (ctx.info.winCount <= 1) return true;
+        var mainNow = getBool(win, "AXMain") === true;
+        ctx.info.isMain = mainNow;
+        return mainNow;
+    };
+
+    var isClipboardUnchanged = function() {
+        if (!hasExpectedCc) return true;
+        var curCc = Number($.NSPasteboard.generalPasteboard.changeCount);
+        return curCc === expectedCc;
     };
 
     var finish = function(payload) {
@@ -1557,12 +1801,16 @@ function run(argv) {
     };
 
     if (ctx.info.winCount > 1 && !ctx.info.isMain) {
-        ensureKey();
+        if (!ensureKey()) {
+            return finish({ok: false, error: "WINDOW_NOT_FOUND"});
+        }
     }
 
     var pair = findPromptAndSend(win);
     if (!pair.ta && (shortcut === "cmd+l" || shortcut === "cmd+shift+l")) {
-        ensureKey();
+        if (!ensureKey()) {
+            return finish({ok: false, error: "WINDOW_NOT_FOUND", walk: pair.walk});
+        }
         var lFlags = (shortcut === "cmd+shift+l")
             ? ($.kCGEventFlagMaskCommand | $.kCGEventFlagMaskShift)
             : $.kCGEventFlagMaskCommand;
@@ -1591,21 +1839,34 @@ function run(argv) {
         return isSameElement(cur, pair.ta);
     };
 
+    var isTaFocusedNow = function() {
+        if (!pair.ta) return false;
+        return isSameElement(getEl(root, "AXFocusedUIElement"), pair.ta);
+    };
+
     if (doPaste) {
         var beforeVal = getStr(pair.ta, "AXValue");
         var wasSendReady = Boolean(pair.sendBtn && getBool(pair.sendBtn, "AXEnabled") === true);
         var focused = focusTextarea();
 
         if (!focused) {
-            ensureKey();
+            if (!ensureKey()) {
+                return finish({ok: false, error: "WINDOW_NOT_FOUND", walk: pair.walk});
+            }
             pair = findPromptAndSend(win);
             if (!pair.ta) {
                 return finish({ok: false, error: "PROMPT_NOT_FOUND", walk: pair.walk});
             }
             focused = focusTextarea();
         }
-        if (!focused) {
+        if (!focused || !isTaFocusedNow()) {
             return finish({ok: false, error: "PROMPT_FOCUS_FAILED", walk: pair.walk});
+        }
+        if (!isTargetMain()) {
+            return finish({ok: false, error: "WINDOW_NOT_FOUND", walk: pair.walk});
+        }
+        if (!isClipboardUnchanged()) {
+            return finish({ok: false, error: "CLIPBOARD_CHANGED", walk: pair.walk});
         }
 
         // Attempt 1: Cmd+V directly to target PID (works in background without raising app)
@@ -1620,18 +1881,35 @@ function run(argv) {
             var changed = (afterVal !== beforeVal) || (!wasSendReady && sendReadyNow);
             if (!changed) {
                 // Attempt 2: make window key inside IDE and trigger Edit -> Paste menu item
-                ensureKey();
+                if (!ensureKey()) {
+                    return finish({ok: false, error: "WINDOW_NOT_FOUND", walk: pair.walk});
+                }
                 pair = findPromptAndSend(win);
                 if (!pair.ta) {
                     return finish({ok: false, error: "PROMPT_NOT_FOUND", walk: pair.walk});
                 }
-                if (!focusTextarea()) {
+                if (!focusTextarea() || !isTaFocusedNow()) {
                     return finish({ok: false, error: "PROMPT_FOCUS_FAILED", walk: pair.walk});
+                }
+                if (!isTargetMain()) {
+                    return finish({ok: false, error: "WINDOW_NOT_FOUND", walk: pair.walk});
+                }
+                if (!isClipboardUnchanged()) {
+                    return finish({ok: false, error: "CLIPBOARD_CHANGED", walk: pair.walk});
                 }
                 var beforeVal2 = getStr(pair.ta, "AXValue");
                 var wasSendReady2 = Boolean(pair.sendBtn && getBool(pair.sendBtn, "AXEnabled") === true);
                 var pastedViaMenu = pressEditPasteMenu(root);
                 if (!pastedViaMenu) {
+                    if (!isTaFocusedNow()) {
+                        return finish({ok: false, error: "PROMPT_FOCUS_FAILED", walk: pair.walk});
+                    }
+                    if (!isTargetMain()) {
+                        return finish({ok: false, error: "WINDOW_NOT_FOUND", walk: pair.walk});
+                    }
+                    if (!isClipboardUnchanged()) {
+                        return finish({ok: false, error: "CLIPBOARD_CHANGED", walk: pair.walk});
+                    }
                     if (!sendKeyToPid(pid, 9, $.kCGEventFlagMaskCommand)) {
                         return finish({ok: false, error: "KEY_EVENT_FAILED", walk: pair.walk});
                     }
@@ -1665,11 +1943,16 @@ function run(argv) {
         }
         if (!btnReady) {
             if (ctx.info.winCount > 1 && !ctx.info.isMain) {
-                ensureKey();
+                if (!ensureKey()) {
+                    return finish({ok: false, error: "WINDOW_NOT_FOUND", walk: pair.walk});
+                }
                 pair = findPromptAndSend(win);
             }
-            if (!pair.ta || !focusTextarea()) {
+            if (!pair.ta || !focusTextarea() || !isTaFocusedNow()) {
                 return finish({ok: false, error: "SUBMIT_FOCUS_FAILED", walk: pair.walk});
+            }
+            if (!isTargetMain()) {
+                return finish({ok: false, error: "WINDOW_NOT_FOUND", walk: pair.walk});
             }
             if (!sendKeyToPid(pid, 36, submitFlags)) {
                 return finish({ok: false, error: "KEY_EVENT_FAILED", walk: pair.walk});
@@ -1693,6 +1976,7 @@ function run(argv) {
                     submit_flags,
                     verify_text_change,
                     timeout_sec=14.0,
+                    expected_cc=expected_cc,
                 )
                 if native_res.get("error") != "UNAVAILABLE":
                     res = native_res
@@ -1711,6 +1995,7 @@ function run(argv) {
                     "1" if submit else "0",
                     str(submit_flags),
                     "1" if verify_text_change else "0",
+                    "" if expected_cc is None else str(expected_cc),
                 ],
                 lang="JavaScript",
                 timeout=18,
@@ -1738,6 +2023,7 @@ function run(argv) {
                 "PASTE_NOT_VERIFIED": "Не удалось подтвердить вставку текста в поле ввода.",
                 "SUBMIT_FOCUS_FAILED": "Не удалось сфокусировать поле ввода для отправки.",
                 "KEY_EVENT_FAILED": "Не удалось создать событие клавиатуры macOS.",
+                "CLIPBOARD_CHANGED": "Буфер обмена изменился до вставки — вставка отменена.",
                 "TIMEOUT": "Таймаут Accessibility при обращении к окну IDE.",
             }
             return False, error_map.get(code, str(code or "Ошибка вставки"))
@@ -1771,10 +2057,10 @@ function run(argv) {
         did_modify_clip = False
         expected_cc: int | None = None
         try:
-            if not self._set_clipboard_text(text):
+            clip_ok, expected_cc = self._set_clipboard_text_with_cc(text)
+            if not clip_ok:
                 return False, "Не удалось скопировать текст в буфер обмена."
             did_modify_clip = True
-            expected_cc = self._get_clipboard_change_count()
 
             ok, info = self._run_paste_submit_jxa(
                 target_title=target.title,
@@ -1783,6 +2069,7 @@ function run(argv) {
                 submit=submit,
                 submit_key=submit_key,
                 verify_text_change=True,
+                expected_cc=expected_cc,
             )
             if not ok:
                 return False, f"Ошибка вставки в {self.cfg.app_name}: {info}"
@@ -1831,12 +2118,11 @@ function run(argv) {
         did_modify_clip = False
         expected_cc: int | None = None
         try:
-            file_ok = self._set_clipboard_file_sync(file_path)
+            file_ok, expected_cc = self._set_clipboard_file_with_cc(file_path)
             win_info = target.title
 
             if file_ok:
                 did_modify_clip = True
-                expected_cc = self._get_clipboard_change_count()
                 ok, info = self._run_paste_submit_jxa(
                     target_title=target.title,
                     focus_shortcut=focus_shortcut,
@@ -1844,6 +2130,7 @@ function run(argv) {
                     submit=False,
                     submit_key=submit_key,
                     verify_text_change=False,
+                    expected_cc=expected_cc,
                 )
                 if ok:
                     win_info = info
@@ -1856,10 +2143,10 @@ function run(argv) {
                 fallback_text = f"Файл вложения: {file_path}"
                 if caption:
                     fallback_text += f"\n{caption}"
-                if not self._set_clipboard_text(fallback_text):
+                clip_ok, expected_cc = self._set_clipboard_text_with_cc(fallback_text)
+                if not clip_ok:
                     return False, "Не удалось скопировать путь к файлу в буфер обмена."
                 did_modify_clip = True
-                expected_cc = self._get_clipboard_change_count()
                 ok, info = self._run_paste_submit_jxa(
                     target_title=target.title,
                     focus_shortcut=focus_shortcut,
@@ -1867,6 +2154,7 @@ function run(argv) {
                     submit=submit,
                     submit_key=submit_key,
                     verify_text_change=True,
+                    expected_cc=expected_cc,
                 )
                 if not ok:
                     return False, f"Ошибка вставки файла/пути: {info}"
@@ -1875,10 +2163,10 @@ function run(argv) {
             # If file pasted directly, now optionally paste caption text and submit
             if caption:
                 time.sleep(0.35)
-                if not self._set_clipboard_text(caption):
+                clip_ok, expected_cc = self._set_clipboard_text_with_cc(caption)
+                if not clip_ok:
                     return False, "Файл вставлен, но не удалось скопировать подпись в буфер обмена."
                 did_modify_clip = True
-                expected_cc = self._get_clipboard_change_count()
                 ok, info = self._run_paste_submit_jxa(
                     target_title=target.title,
                     focus_shortcut="none",
@@ -1886,6 +2174,7 @@ function run(argv) {
                     submit=submit,
                     submit_key=submit_key,
                     verify_text_change=True,
+                    expected_cc=expected_cc,
                 )
                 if not ok:
                     return False, f"Файл вставлен, но ошибка вставки подписи: {info}"
@@ -2006,7 +2295,7 @@ function run(argv) {
 
         jxa = _JXA_COMMON + r'''
 function isInteractiveChangesRole(el, role) {
-    if (role === "AXButton" || role === "AXLink" || role === "AXMenuItem") return true;
+    if (role === "AXButton" || role === "AXMenuItem") return true;
     if (role === "AXGroup" && hasAction(el, "AXPress")) return true;
     return false;
 }
@@ -2048,9 +2337,8 @@ function run(argv) {
     matches.sort(function(a, b) {
         var rank = function(r) {
             if (r === "AXButton") return 0;
-            if (r === "AXLink") return 1;
-            if (r === "AXMenuItem") return 2;
-            return 3;
+            if (r === "AXMenuItem") return 1;
+            return 2;
         };
         return rank(a.role) - rank(b.role);
     });
@@ -2165,13 +2453,13 @@ function run(argv) {
         if (role === "AXButton" || role === "AXPopUpButton" || role === "AXMenuButton" || role === "AXToggleButton") {
             var lbl = (getStr(el, "AXTitle") || getStr(el, "AXDescription") || getStr(el, "AXValue")).replace(/\s+/g, " ").trim();
             if (lbl) {
-                if (/^Conversation:\s*/i.test(lbl)) {
+                if (!state.conversation && /^Conversation:\s*/i.test(lbl)) {
                     state.conversation = lbl.replace(/^Conversation:\s*/i, "");
-                } else if (/^Select model,\s*current:\s*/i.test(lbl)) {
+                } else if (!state.model && /^Select model,\s*current:\s*/i.test(lbl)) {
                     state.model = lbl.replace(/^Select model,\s*current:\s*/i, "");
-                } else if (/^Agent permissions preset selector,\s*current:\s*/i.test(lbl)) {
+                } else if (!state.permission_mode && /^Agent permissions preset selector,\s*current:\s*/i.test(lbl)) {
                     state.permission_mode = lbl.replace(/^Agent permissions preset selector,\s*current:\s*/i, "");
-                } else if (/^pulse AGY/i.test(lbl)) {
+                } else if (!state.status_pulse && /^pulse AGY/i.test(lbl)) {
                     state.status_pulse = lbl;
                 } else if (/^accept\s+all$/i.test(lbl)) {
                     state.has_accept_all = true;
@@ -2232,13 +2520,15 @@ function run(argv) {
         """Map normalized project folder path -> latest lastConversationId from IDE workspaceStorage."""
         ws_root = self.cfg.storage_json.parent.parent / "workspaceStorage"
         if not ws_root.is_dir():
+            self._ws_conv_cache.clear()
             return {}
-        best: dict[str, tuple[float, str]] = {}
+        best: dict[str, tuple[int, str]] = {}
         try:
             entries = list(ws_root.iterdir())
         except OSError as exc:
             log.debug("Failed listing workspaceStorage %s: %s", ws_root, exc)
             return {}
+        seen_keys: set[str] = set()
         for ws in entries:
             wj = ws / "workspace.json"
             sdb = ws / "state.vscdb"
@@ -2246,19 +2536,48 @@ function run(argv) {
             if not wj.is_file() or not sdb.is_file():
                 continue
             try:
-                folder_uri = json.loads(wj.read_text(encoding="utf-8")).get("folder")
-                raw_path = _file_uri_to_path(folder_uri)
-                if not raw_path:
-                    continue
-                resolved = _safe_resolve_path(raw_path)
-                if resolved is None:
-                    continue
-                folder_path = str(resolved)  # preserves "/" cleanly
-                wal_mtime = wal.stat().st_mtime if wal.exists() else 0.0
-                mtime = max(sdb.stat().st_mtime, wal_mtime)
-            except Exception as exc:
+                sdb_st = sdb.stat()
+                wj_st = wj.stat()
+                wal_st = wal.stat() if wal.exists() else None
+                wal_mtime_ns = wal_st.st_mtime_ns if wal_st is not None else 0
+                wal_size = wal_st.st_size if wal_st is not None else 0
+                cache_key = (
+                    sdb_st.st_mtime_ns,
+                    sdb_st.st_size,
+                    wal_mtime_ns,
+                    wal_size,
+                    wj_st.st_mtime_ns,
+                    wj_st.st_size,
+                )
+                mtime_ns = max(sdb_st.st_mtime_ns, wal_mtime_ns)
+            except OSError as exc:
                 log.debug("Skipping workspace entry %s: %s", ws, exc)
                 continue
+
+            sdb_key = str(sdb)
+            seen_keys.add(sdb_key)
+            cached = self._ws_conv_cache.get(sdb_key)
+            if cached is not None and cached[0] == cache_key:
+                folder_path_c, cached_mtime_ns, lcid_c = cached[1], cached[2], cached[3]
+                if folder_path_c and lcid_c:
+                    prev = best.get(folder_path_c)
+                    if prev is None or cached_mtime_ns > prev[0]:
+                        best[folder_path_c] = (cached_mtime_ns, lcid_c)
+                continue
+
+            try:
+                folder_uri = json.loads(wj.read_text(encoding="utf-8")).get("folder")
+                raw_path = _file_uri_to_path(folder_uri)
+                resolved = _safe_resolve_path(raw_path) if raw_path else None
+                folder_path = str(resolved) if resolved is not None else None
+            except Exception as exc:
+                log.debug("Skipping workspace entry %s: %s", ws, exc)
+                self._ws_conv_cache[sdb_key] = (cache_key, None, 0, "")
+                continue
+            if not folder_path:
+                self._ws_conv_cache[sdb_key] = (cache_key, None, 0, "")
+                continue
+
             try:
                 conn = sqlite3.connect(f"{sdb.as_uri()}?mode=ro", uri=True, timeout=1.5)
                 try:
@@ -2267,18 +2586,39 @@ function run(argv) {
                     ).fetchone()
                 finally:
                     conn.close()
-                if not row or not row[0]:
-                    continue
-                data = json.loads(row[0])
-                lcid = str(data.get("lastConversationId") or "").strip() if isinstance(data, dict) else ""
-            except Exception as exc:
+            except sqlite3.Error as exc:
                 log.debug("Failed reading state.vscdb %s: %s", sdb, exc)
                 continue
+            except Exception as exc:
+                log.debug("Failed reading state.vscdb %s: %s", sdb, exc)
+                self._ws_conv_cache[sdb_key] = (cache_key, None, 0, "")
+                continue
+
+            lcid = ""
+            if row and row[0]:
+                try:
+                    data = json.loads(row[0])
+                    if isinstance(data, dict):
+                        cand_id = str(data.get("lastConversationId") or "").strip()
+                        if _SAFE_CONVERSATION_ID_RE.fullmatch(cand_id):
+                            lcid = cand_id
+                        elif cand_id:
+                            log.warning(
+                                "Ignoring unsafe lastConversationId in %s: %r", sdb, cand_id[:64]
+                            )
+                except Exception as exc:
+                    log.debug("Failed parsing state.vscdb JSON %s: %s", sdb, exc)
+
+            self._ws_conv_cache[sdb_key] = (cache_key, folder_path, mtime_ns, lcid)
             if not lcid:
                 continue
             prev = best.get(folder_path)
-            if prev is None or mtime > prev[0]:
-                best[folder_path] = (mtime, lcid)
+            if prev is None or mtime_ns > prev[0]:
+                best[folder_path] = (mtime_ns, lcid)
+
+        for stale in list(self._ws_conv_cache.keys()):
+            if stale not in seen_keys:
+                self._ws_conv_cache.pop(stale, None)
         return {k: v[1] for k, v in best.items()}
 
     async def read_workspace_last_conversations(self) -> dict[str, str]:
@@ -2330,6 +2670,30 @@ function collectStaticTexts(rootEl, maxNodes) {
     return texts;
 }
 
+function isSearchConvPlaceholder(ph) {
+    if (!ph || ph.length > 512) return false;
+    var low = ph.toLowerCase();
+    var i = low.indexOf("search");
+    return i !== -1 && low.indexOf("conversation", i + 6) !== -1;
+}
+
+function titleHasProject(title, projLow) {
+    if (!title || !projLow) return false;
+    var t = String(title).trim();
+    var parts = [t];
+    var seps = [" — ", " - "];
+    for (var s = 0; s < seps.length; s++) {
+        if (t.indexOf(seps[s]) !== -1) {
+            parts = t.split(seps[s]);
+            break;
+        }
+    }
+    for (var i = 0; i < parts.length; i++) {
+        if (parts[i].trim().toLowerCase() === projLow) return true;
+    }
+    return false;
+}
+
 function findConversationControls(win) {
     var out = {curConv: "", links: [], searchBtn: null, combo: null, walk: null};
     out.walk = walkAX(win, {maxDepth: 80, maxNodes: 25000}, function(el) {
@@ -2346,7 +2710,7 @@ function findConversationControls(win) {
             if (llbl) out.links.push({el: el, label: llbl});
         } else if (!out.combo && (role === "AXComboBox" || role === "AXTextField")) {
             var ph = getStr(el, "AXPlaceholderValue");
-            if (ph && /search.*conversation/i.test(ph)) {
+            if (isSearchConvPlaceholder(ph)) {
                 out.combo = el;
             }
         }
@@ -2358,6 +2722,7 @@ function findConversationControls(win) {
 function findMatchingMenuItem(win, wantLow, projLow) {
     var best = null;
     var bestScore = 0;
+    var menuSeps = [" — ", " - ", " · ", " | ", " / "];
     walkAX(win, {maxDepth: 80, maxNodes: 25000}, function(el) {
         if (getStr(el, "AXRole") !== "AXMenuItem") return true;
         var lbl = (getStr(el, "AXTitle") || getStr(el, "AXDescription") || getStr(el, "AXValue")).replace(/\s+/g, " ").trim();
@@ -2375,8 +2740,19 @@ function findMatchingMenuItem(win, wantLow, projLow) {
 
         var projMatch = false;
         if (projLow) {
-            projMatch = projExact || (lblLow.indexOf(" " + projLow + " ") !== -1) ||
-                (lblLow.length > projLow.length && lblLow.slice(-projLow.length - 1) === (" " + projLow));
+            projMatch = projExact;
+            if (!projMatch) {
+                for (var s = 0; s < menuSeps.length; s++) {
+                    var suf = menuSeps[s] + projLow;
+                    if (lblLow.length >= suf.length && lblLow.slice(-suf.length) === suf) {
+                        projMatch = true;
+                        break;
+                    }
+                }
+            }
+            if (!projMatch && lblLow.length > projLow.length && lblLow.slice(-projLow.length - 1) === (" " + projLow)) {
+                projMatch = true;
+            }
         }
 
         var score = 0;
@@ -2384,7 +2760,6 @@ function findMatchingMenuItem(win, wantLow, projLow) {
         else if (exactText && !projLow) score = 3;
         else if (prefixMatch && projMatch) score = 2;
         else if (prefixMatch && !projLow) score = 1;
-        else if (exactText) score = 1; // fallback only if no project-matched entry exists
 
         if (score > bestScore && hasAction(el, "AXPress")) {
             bestScore = score;
@@ -2401,6 +2776,9 @@ function run(argv) {
     var wantConv = argv[2] || "";
     var projName = (argv[3] || "").trim();
     var doPasteFilter = argv[4] === "1";
+    var expectedCcRaw = argv[5] || "";
+    var hasExpectedCc = expectedCcRaw !== "";
+    var expectedCc = hasExpectedCc ? Number(expectedCcRaw) : NaN;
     var wantLow = wantConv.toLowerCase();
     var projLow = projName.toLowerCase();
 
@@ -2415,6 +2793,27 @@ function run(argv) {
         return JSON.stringify({ok: false, error: "NO_WINDOWS", ax_manual_err: axManual.err});
     }
     var win = ctx.info.win;
+    var winTitle = ctx.info.title || wantTitle;
+    var initialHasProj = titleHasProject(winTitle, projLow);
+
+    var ensureKey = function() {
+        var ctx2 = ensureTargetWindow(root, app, pid, winTitle, true, true);
+        if (!ctx2.info) return false;
+        win = ctx2.info.win;
+        ctx.info = ctx2.info;
+        delay(0.12);
+        if (ctx2.info.winCount > 1) {
+            ctx2.info.isMain = getBool(win, "AXMain") === true;
+            if (!ctx2.info.isMain) return false;
+        }
+        return true;
+    };
+
+    var isClipboardUnchanged = function() {
+        if (!hasExpectedCc) return true;
+        return Number($.NSPasteboard.generalPasteboard.changeCount) === expectedCc;
+    };
+
     var finish = function(obj) {
         obj.ax_manual_err = axManual.err;
         if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
@@ -2425,6 +2824,11 @@ function run(argv) {
 
     // If the chat panel is closed (no Conversation: button and no Search button), open it with Cmd+L.
     if (!controls.curConv && !controls.searchBtn && controls.links.length === 0) {
+        if (ctx.info.winCount > 1 && !ctx.info.isMain) {
+            if (!ensureKey()) {
+                return finish({ok: false, error: "WINDOW_NOT_FOUND", walk: controls.walk});
+            }
+        }
         sendKeyToPid(pid, 37, $.kCGEventFlagMaskCommand);
         for (var o = 0; o < 4; o++) {
             delay(0.25);
@@ -2433,9 +2837,9 @@ function run(argv) {
         }
         if (!controls.curConv && !controls.searchBtn && controls.links.length === 0) {
             if (ctx.info.winCount > 1 && !ctx.info.isMain) {
-                try { $.AXUIElementSetAttributeValue(win, $("AXMain"), $(true)); } catch (e) {}
-                try { $.AXUIElementPerformAction(win, $("AXRaise")); } catch (e) {}
-                delay(0.15);
+                if (!ensureKey()) {
+                    return finish({ok: false, error: "WINDOW_NOT_FOUND", walk: controls.walk});
+                }
             }
             sendKeyToPid(pid, 37, $.kCGEventFlagMaskCommand);
             for (var o2 = 0; o2 < 4; o2++) {
@@ -2456,6 +2860,10 @@ function run(argv) {
             delay(0.2);
             activeAfter = readActiveConversation(win).conversation;
             if (activeAfter && activeAfter.toLowerCase() === wantLow) {
+                var curTitle = getStr(win, "AXTitle").trim();
+                if (projLow && initialHasProj && curTitle && !titleHasProject(curTitle, projLow)) {
+                    return finish({ok: false, error: "SWITCH_NOT_VERIFIED", current: activeAfter, walk: controls.walk});
+                }
                 delay(0.15);
                 return finish({ok: true, status: method, title: activeAfter, walk: controls.walk});
             }
@@ -2487,8 +2895,31 @@ function run(argv) {
     if (!itemMatch && doPasteFilter) {
         var afterOpen = findConversationControls(win);
         if (afterOpen.combo) {
-            try { $.AXUIElementSetAttributeValue(afterOpen.combo, $("AXFocused"), $(true)); } catch (e) {}
+            if (ctx.info.winCount > 1 && !ctx.info.isMain) {
+                if (!ensureKey()) {
+                    return finish({ok: false, error: "WINDOW_NOT_FOUND", walk: afterOpen.walk});
+                }
+            }
+            var combo = afterOpen.combo;
+            try { $.AXUIElementSetAttributeValue(combo, $("AXFocused"), $(true)); } catch (e) {}
             delay(0.1);
+            var curFocus = getEl(root, "AXFocusedUIElement");
+            if (!isSameElement(curFocus, combo)) {
+                try { $.AXUIElementPerformAction(combo, $("AXPress")); } catch (e) {}
+                delay(0.08);
+                try { $.AXUIElementSetAttributeValue(combo, $("AXFocused"), $(true)); } catch (e) {}
+                delay(0.1);
+                curFocus = getEl(root, "AXFocusedUIElement");
+            }
+            if (!isSameElement(curFocus, combo)) {
+                return finish({ok: false, error: "FOCUS_FAILED", walk: afterOpen.walk});
+            }
+            if (ctx.info.winCount > 1 && getBool(win, "AXMain") !== true) {
+                return finish({ok: false, error: "WINDOW_NOT_FOUND", walk: afterOpen.walk});
+            }
+            if (!isClipboardUnchanged()) {
+                return finish({ok: false, error: "CLIPBOARD_CHANGED", walk: afterOpen.walk});
+            }
             sendKeyToPid(pid, 9, $.kCGEventFlagMaskCommand);
             delay(0.45);
             itemMatch = findMatchingMenuItem(win, wantLow, projLow);
@@ -2508,7 +2939,7 @@ function run(argv) {
     return verifySwitch("switched_search");
 }
 '''
-        def _invoke(do_paste_filter: bool) -> tuple[dict[str, Any] | None, str]:
+        def _invoke(do_paste_filter: bool, expected_cc: int | None = None) -> tuple[dict[str, Any] | None, str]:
             if mac_ax.is_available():
                 try:
                     native_res = mac_ax.switch_to_conversation(
@@ -2518,6 +2949,7 @@ function run(argv) {
                         proj,
                         do_paste_filter,
                         timeout_sec=16.0,
+                        expected_cc=expected_cc,
                     )
                     if native_res.get("error") != "UNAVAILABLE":
                         return native_res, ""
@@ -2526,7 +2958,14 @@ function run(argv) {
                     return None, str(exc)
             rc, out, jerr = self._run_osascript(
                 jxa,
-                [self.cfg.app_name, target.title, want_conv, proj, "1" if do_paste_filter else "0"],
+                [
+                    self.cfg.app_name,
+                    target.title,
+                    want_conv,
+                    proj,
+                    "1" if do_paste_filter else "0",
+                    "" if expected_cc is None else str(expected_cc),
+                ],
                 lang="JavaScript",
                 timeout=20,
             )
@@ -2546,10 +2985,10 @@ function run(argv) {
             did_modify_clip = False
             expected_cc: int | None = None
             try:
-                if self._set_clipboard_text(want_conv):
+                clip_ok, expected_cc = self._set_clipboard_text_with_cc(want_conv)
+                if clip_ok:
                     did_modify_clip = True
-                    expected_cc = self._get_clipboard_change_count()
-                    parsed_res2, err_msg2 = _invoke(True)
+                    parsed_res2, err_msg2 = _invoke(True, expected_cc=expected_cc)
                     if parsed_res2 is not None:
                         parsed_res, err_msg = parsed_res2, err_msg2
             finally:
@@ -2644,9 +3083,20 @@ function run(argv) {
         via = "AXPress";
     } else {
         var par = getEl(cand.el, "AXParent");
-        if (par && $.AXUIElementPerformAction(par, $("AXPress")) === 0) {
-            ok = true;
-            via = "AXPress_parent";
+        if (par) {
+            var prole = getStr(par, "AXRole");
+            var isInteractiveParent = (
+                prole === "AXButton" ||
+                prole === "AXPopUpButton" ||
+                prole === "AXMenuButton" ||
+                prole === "AXToggleButton" ||
+                prole === "AXMenuItem" ||
+                (prole === "AXGroup" && hasAction(par, "AXPress"))
+            );
+            if (isInteractiveParent && $.AXUIElementPerformAction(par, $("AXPress")) === 0) {
+                ok = true;
+                via = "AXPress_parent";
+            }
         }
     }
     if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
@@ -2737,13 +3187,29 @@ var _POPUP_ROLES = {
     "AXRadioButton": true
 };
 
+var _POPUP_CONTAINER_ROLES = {
+    "AXMenu": true,
+    "AXPopover": true,
+    "AXSheet": true
+};
+
 function scanInteractiveAndMenus(win) {
     var items = [];
     var menus = [];
+    var containers = [];
+    var openContainers = [];
     var stats = walkAX(win, {maxDepth: 80, maxNodes: 25000}, function(el, depth, ancestors) {
+        while (openContainers.length > 0 && openContainers[openContainers.length - 1].depth >= depth) {
+            openContainers.pop();
+        }
         var role = getStr(el, "AXRole");
-        if (role === "AXMenu") {
-            menus.push(el);
+        if (_POPUP_CONTAINER_ROLES[role]) {
+            var cidx = containers.length;
+            containers.push(el);
+            openContainers.push({depth: depth, idx: cidx});
+            if (role === "AXMenu") {
+                menus.push(el);
+            }
             return true;
         }
         if (_POPUP_ROLES[role]) {
@@ -2758,12 +3224,13 @@ function scanInteractiveAndMenus(win) {
                         }
                     }
                 }
-                items.push({el: el, role: role, label: lbl, inMenu: inMenu});
+                var cidxs = openContainers.map(function(entry) { return entry.idx; });
+                items.push({el: el, role: role, label: lbl, inMenu: inMenu, containerIdxs: cidxs});
             }
         }
         return true;
     });
-    return {items: items, menus: menus, walk: stats};
+    return {items: items, menus: menus, containers: containers, walk: stats};
 }
 
 function normLabel(s) {
@@ -2774,7 +3241,7 @@ function normLabel(s) {
         .toLowerCase();
 }
 
-function dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus) {
+function dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus, freshContainers) {
     for (var i = 0; i < freshMenus.length; i++) {
         try {
             if ($.AXUIElementPerformAction(freshMenus[i], $("AXCancel")) === 0) {
@@ -2782,8 +3249,18 @@ function dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus) {
             }
         } catch (e) {}
     }
+    for (var c = 0; c < freshContainers.length; c++) {
+        try {
+            if ($.AXUIElementPerformAction(freshContainers[c], $("AXCancel")) === 0) {
+                return;
+            }
+        } catch (e) {}
+    }
     if (ctx.info.winCount > 1 && !ctx.info.isMain) {
-        ensureTargetWindow(root, app, pid, winTitle, true, true);
+        var ctx2 = ensureTargetWindow(root, app, pid, winTitle, true, true);
+        if (!ctx2.info || (ctx2.info.winCount > 1 && getBool(ctx2.info.win, "AXMain") !== true)) {
+            return;
+        }
         delay(0.08);
     } else if (targetWin) {
         try { $.AXUIElementSetAttributeValue(targetWin, $("AXFocused"), $(true)); } catch (e) {}
@@ -2813,6 +3290,7 @@ function run(argv) {
     var before = scanInteractiveAndMenus(targetWin);
     var beforeEls = before.items.map(function(x) { return x.el; });
     var beforeMenus = before.menus;
+    var beforeContainers = before.containers;
 
     var popups = before.items.filter(function(x) { return popupPat.test(x.label); });
     if (popups.length === 0) {
@@ -2829,23 +3307,41 @@ function run(argv) {
 
     var after = scanInteractiveAndMenus(targetWin);
     var freshMenus = after.menus.filter(function(m) { return !containsElement(beforeMenus, m); });
-    var freshAll = [];
+    var freshContainers = [];
+    var freshContainerIdxMap = Object.create(null);
+    for (var ci = 0; ci < after.containers.length; ci++) {
+        if (!containsElement(beforeContainers, after.containers[ci])) {
+            freshContainers.push(after.containers[ci]);
+            freshContainerIdxMap[String(ci)] = true;
+        }
+    }
+    var freshPopupItems = [];
     var freshMenuItems = [];
     for (var a = 0; a < after.items.length; a++) {
         var it = after.items[a];
         if (!containsElement(beforeEls, it.el) && it.label.length >= 2 && it.label.length <= 120) {
-            freshAll.push(it);
             if (it.role === "AXMenuItem" || it.inMenu) {
                 freshMenuItems.push(it);
+            } else {
+                var inFreshContainer = false;
+                for (var j = 0; j < it.containerIdxs.length; j++) {
+                    if (freshContainerIdxMap[String(it.containerIdxs[j])]) {
+                        inFreshContainer = true;
+                        break;
+                    }
+                }
+                if (inFreshContainer) {
+                    freshPopupItems.push(it);
+                }
             }
         }
     }
-    var fresh = freshMenuItems.length > 0 ? freshMenuItems : freshAll;
+    var fresh = freshMenuItems.length > 0 ? freshMenuItems : freshPopupItems;
 
     if (!selectTarget) {
-        dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus);
+        dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus, freshContainers);
         if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
-        var seen = {};
+        var seen = Object.create(null);
         var names = [];
         for (var f = 0; f < fresh.length; f++) {
             if (!seen[fresh[f].label]) {
@@ -2866,7 +3362,7 @@ function run(argv) {
         matches = fresh.filter(function(it) { return normLabel(it.label) === wantNorm; });
     }
     if (matches.length > 1) {
-        dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus);
+        dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus, freshContainers);
         if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
         return JSON.stringify({
             ok: false,
@@ -2877,14 +3373,14 @@ function run(argv) {
         });
     }
     if (matches.length === 0) {
-        dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus);
+        dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus, freshContainers);
         if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
         return JSON.stringify({ok: false, error: "OPTION_NOT_FOUND", ax_manual_err: axManual.err, walk: after.walk});
     }
     var chosen = matches[0];
     var cErr = $.AXUIElementPerformAction(chosen.el, $("AXPress"));
     if (cErr !== 0) {
-        dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus);
+        dismissPopup(root, app, pid, targetWin, ctx, winTitle, freshMenus, freshContainers);
         if (!ctx.wasActive) restoreFrontApp(ctx.prevApp, pid);
         return JSON.stringify({ok: false, error: "OPTION_PRESS_FAILED", ax_manual_err: axManual.err, walk: after.walk});
     }

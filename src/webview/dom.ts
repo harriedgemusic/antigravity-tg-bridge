@@ -28,7 +28,5 @@ export function el<K extends keyof HTMLElementTagNameMap>(
 }
 
 export function clear(node: HTMLElement): void {
-  while (node.firstChild) {
-    node.removeChild(node.firstChild)
-  }
+  node.replaceChildren()
 }

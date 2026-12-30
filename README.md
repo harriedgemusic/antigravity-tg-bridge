@@ -34,7 +34,7 @@ An **Antigravity IDE extension** (macOS) that turns your Telegram bot into an al
 1. **Install the extension** from a `.vsix` release (or build from source — see below):
    ```bash
    "/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide" \
-     --install-extension antigravity-tg-bridge-0.1.4.vsix
+     --install-extension antigravity-tg-bridge-0.1.5.vsix
    ```
 2. Reload Antigravity IDE. Click the **Telegram Bridge** icon in the Activity Bar (or click **TG: Setup** in the status bar) to open the **Settings** page.
 3. Enter your **Telegram Bot Token** from `@BotFather`.
@@ -143,7 +143,7 @@ MIT — see [LICENSE](LICENSE).
 1. **Установите расширение** из `.vsix`-релиза (или соберите из исходников — см. ниже):
    ```bash
    "/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide" \
-     --install-extension antigravity-tg-bridge-0.1.4.vsix
+     --install-extension antigravity-tg-bridge-0.1.5.vsix
    ```
 2. Перезагрузите Antigravity IDE. Нажмите на иконку **Telegram Bridge** на боковой панели (или **TG: Setup** в строке состояния), чтобы открыть страницу **Settings**.
 3. Введите **токен Telegram-бота** от `@BotFather`.

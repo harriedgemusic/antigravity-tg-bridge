@@ -8,6 +8,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider, vscode.D
   static readonly viewType = 'antigravityTgBridge.statusView'
   private view: vscode.WebviewView | undefined
   private readonly disposables: vscode.Disposable[] = []
+  private viewDisposables: vscode.Disposable[] = []
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -20,7 +21,13 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider, vscode.D
     )
   }
 
+  private disposeViewListeners(): void {
+    for (const d of this.viewDisposables) d.dispose()
+    this.viewDisposables = []
+  }
+
   resolveWebviewView(webviewView: vscode.WebviewView): void {
+    this.disposeViewListeners()
     this.view = webviewView
     webviewView.webview.options = {
       enableScripts: true,
@@ -28,12 +35,20 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider, vscode.D
     }
     webviewView.webview.html = this.buildHtml(webviewView.webview)
 
-    this.disposables.push(
+    this.viewDisposables.push(
       webviewView.webview.onDidReceiveMessage((msg: SidebarIncomingMessage) => {
         void this.handleMessage(msg)
       }),
+      webviewView.onDidChangeVisibility(() => {
+        if (webviewView.visible) {
+          void this.pushState()
+        }
+      }),
       webviewView.onDidDispose(() => {
-        if (this.view === webviewView) this.view = undefined
+        if (this.view === webviewView) {
+          this.view = undefined
+          this.disposeViewListeners()
+        }
       }),
     )
   }
@@ -68,8 +83,10 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider, vscode.D
   }
 
   async pushState(lastTest?: SidebarOutgoingMessage['lastTest']): Promise<void> {
-    if (!this.view) return
-    const diag = await this.manager.refreshDiagnostics()
+    if (!this.view || !this.view.visible) return
+    const diag =
+      this.manager.getCachedDiagnostics() ?? (await this.manager.refreshDiagnostics())
+    if (!this.view || !this.view.visible) return
     const settings = readBridgeSettings()
     const payload: SidebarOutgoingMessage = {
       type: 'state',
@@ -186,6 +203,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider, vscode.D
   }
 
   dispose(): void {
+    this.disposeViewListeners()
     for (const d of this.disposables) d.dispose()
   }
 }

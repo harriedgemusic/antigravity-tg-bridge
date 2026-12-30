@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import logging
+import os
 import sys
 import threading
 import time
@@ -17,7 +18,9 @@ log = logging.getLogger(__name__)
 
 # Noise / temporary file filters
 _IGNORED_DIR_NAMES = frozenset({"scratch", ".DS_Store", "chunks", "__pycache__", ".git"})
+_IGNORED_DIR_NAMES_CASEFOLD = frozenset(name.casefold() for name in _IGNORED_DIR_NAMES)
 _IGNORED_FILE_NAMES = frozenset({".DS_Store"})
+_IGNORED_FILE_NAMES_CASEFOLD = frozenset(name.casefold() for name in _IGNORED_FILE_NAMES)
 _IGNORED_SUFFIXES = (
     ".lock",
     ".tmp",
@@ -66,24 +69,56 @@ _AX_WINDOW_NOTIFICATIONS = (
     "AXWindowDeminiaturized",
 )
 _HEALTH_CHECK_INTERVAL_SEC = 3.0
+_MAX_TRACKED_WINDOWS = 256
+_DEFAULT_IDE_APP_NAME = "Antigravity IDE"
+_DEFAULT_IDE_BUNDLE_ID = "com.google.antigravity-ide"
 
 
 def _is_noise_name(name: str) -> bool:
-    if not name or name in _IGNORED_FILE_NAMES:
+    if not name:
         return True
-    if name.startswith(".#") or ".___jb_" in name:
+    low = name.casefold()
+    if low in _IGNORED_FILE_NAMES_CASEFOLD:
         return True
-    low = name.lower()
+    if name.startswith(".#") or ".___jb_" in low:
+        return True
     return low.endswith(_IGNORED_SUFFIXES)
 
 
 def _relative_to_root(path: str | Path, root: Path) -> Path | None:
-    candidate = Path(path)
+    raw = path if isinstance(path, str) else os.fspath(path)
+    root_str = str(root)
+    root_norm = root_str.rstrip(os.sep)
+    if raw == root_norm or raw == root_str:
+        return Path()
+    prefix = (root_norm + os.sep) if root_norm else os.sep
+    if raw.startswith(prefix):
+        rel_str = raw[len(prefix):].lstrip(os.sep)
+        if ".." not in rel_str.split(os.sep):
+            return Path(rel_str) if rel_str else Path()
+    else:
+        # Handle common macOS /var, /tmp, /etc <-> /private/... aliases without stat/resolve
+        alt_raw = ""
+        if raw.startswith("/private/"):
+            alt_raw = raw[8:]
+        elif raw.startswith(("/var/", "/tmp/", "/etc/")):
+            alt_raw = "/private" + raw
+        if alt_raw:
+            if alt_raw == root_norm:
+                return Path()
+            if alt_raw.startswith(prefix):
+                rel_str = alt_raw[len(prefix):].lstrip(os.sep)
+                if ".." not in rel_str.split(os.sep):
+                    return Path(rel_str) if rel_str else Path()
+        if os.path.isabs(raw) and os.path.isabs(root_str):
+            if not raw.casefold().startswith(prefix.casefold()):
+                return None
+    candidate = Path(raw)
     try:
         return candidate.relative_to(root)
     except ValueError:
         try:
-            return candidate.resolve().relative_to(root)
+            return candidate.resolve().relative_to(root.resolve())
         except Exception:
             return None
 
@@ -93,7 +128,7 @@ def is_brain_relevant(path: str | Path, brain_dir: Path) -> bool:
     rel = _relative_to_root(path, brain_dir)
     if rel is None or not rel.parts:
         return False
-    if any(part in _IGNORED_DIR_NAMES for part in rel.parts):
+    if any(part.casefold() in _IGNORED_DIR_NAMES_CASEFOLD for part in rel.parts):
         return False
     name = rel.parts[-1]
     if _is_noise_name(name):
@@ -157,11 +192,14 @@ def _matches_ide_app(running_app: Any, app_name: str) -> bool:
 
     if any(token in bid for token in _EXCLUDED_APP_TOKENS):
         return False
-    if bid == "com.google.antigravity-ide":
-        return True
-    if "antigravity-ide" in bid:
-        return True
-    return bool(app_name and name.lower() == app_name.lower())
+    target_name = (app_name or "").strip()
+    if target_name.casefold() == _DEFAULT_IDE_APP_NAME.casefold():
+        if bid == _DEFAULT_IDE_BUNDLE_ID:
+            return True
+        if bid:
+            return False
+        return name.casefold() == target_name.casefold()
+    return bool(target_name and name.casefold() == target_name.casefold())
 
 
 def _find_ide_pid(ws: Any, app_name: str) -> int:
@@ -616,6 +654,12 @@ class MacWindowMonitor:
                 return
             if self._is_tracked_window(element_ptr):
                 return
+            if len(self._tracked_windows) >= _MAX_TRACKED_WINDOWS:
+                log.debug(
+                    "Tracked AX window limit reached (%d); skipping new subscription",
+                    _MAX_TRACKED_WINDOWS,
+                )
+                return
             subscribed_any = False
             destroyed_ok = False
             for notif_name in _AX_WINDOW_NOTIFICATIONS:
@@ -681,7 +725,7 @@ class MacWindowMonitor:
             try:
                 if ax.cf.CFGetTypeID(val.value) != ax.cf.CFArrayGetTypeID():
                     return [], False
-                count = ax.cf.CFArrayGetCount(val.value)
+                count = min(int(ax.cf.CFArrayGetCount(val.value)), _MAX_TRACKED_WINDOWS)
                 ui_type = ax.app_svc.AXUIElementGetTypeID()
                 for i in range(count):
                     win_ptr = ax.cf.CFArrayGetValueAtIndex(val.value, i)
@@ -763,7 +807,7 @@ class MacWindowMonitor:
             if not notif_name:
                 return
             if notif_name == "AXWindowCreated":
-                if element_ptr:
+                if element_ptr and self._read_element_role(int(element_ptr)) == "AXWindow":
                     self._subscribe_window_element(int(element_ptr))
                 self._emit("ax:AXWindowCreated")
             elif notif_name == "AXUIElementDestroyed":
@@ -856,11 +900,15 @@ class MacWindowMonitor:
             if not source:
                 self._detach_ax_observer()
                 return False
+            missing_runloop = False
             with self._lock:
                 if not self._runloop:
-                    self._detach_ax_observer()
-                    return False
-                ax.cf.CFRunLoopAddSource(self._runloop, source, ax.k_default_mode)
+                    missing_runloop = True
+                else:
+                    ax.cf.CFRunLoopAddSource(self._runloop, source, ax.k_default_mode)
+            if missing_runloop:
+                self._detach_ax_observer()
+                return False
             self._warned_ax_error = False
             self._warned_untrusted = False
             log.info(

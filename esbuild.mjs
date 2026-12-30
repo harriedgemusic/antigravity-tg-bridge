@@ -12,7 +12,7 @@ const configs = [
     target: 'node22',
     external: ['vscode'],
     sourcemap: true,
-    minify: false,
+    minify: !watch,
   },
   {
     entryPoints: ['src/webview/settings.ts'],
@@ -22,7 +22,7 @@ const configs = [
     format: 'iife',
     target: 'es2022',
     sourcemap: true,
-    minify: false,
+    minify: !watch,
   },
   {
     entryPoints: ['src/webview/sidebar.ts'],
@@ -32,7 +32,7 @@ const configs = [
     format: 'iife',
     target: 'es2022',
     sourcemap: true,
-    minify: false,
+    minify: !watch,
   },
 ]
 

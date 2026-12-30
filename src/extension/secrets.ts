@@ -15,8 +15,27 @@ export class SecretStore {
     forumChatId: '',
     hookServerToken: '',
   }
+  private cachedSensitiveIds: string[] = []
 
   constructor(private readonly secrets: vscode.SecretStorage) {}
+
+  private rebuildSensitiveIds(): void {
+    const ids: string[] = []
+    for (const part of this.cached.allowedUserIds.split(/[,\s]+/)) {
+      const clean = part.trim()
+      if (/^\d{5,}$/.test(clean)) ids.push(clean)
+    }
+    for (const part of this.cached.forumChatId.split(/[,\s]+/)) {
+      const clean = part.trim()
+      if (/^-?\d+$/.test(clean) && clean.replace(/^-/, '').length >= 5) {
+        ids.push(clean)
+        if (clean.startsWith('-100') && clean.length >= 9) {
+          ids.push(clean.slice(4))
+        }
+      }
+    }
+    this.cachedSensitiveIds = ids
+  }
 
   async load(): Promise<BridgeSecrets> {
     const [botToken, allowedUserIds, forumChatId, hookServerToken] = await Promise.all([
@@ -31,6 +50,7 @@ export class SecretStore {
       forumChatId: (forumChatId ?? '').trim(),
       hookServerToken: (hookServerToken ?? '').trim(),
     }
+    this.rebuildSensitiveIds()
     return { ...this.cached }
   }
 
@@ -68,6 +88,7 @@ export class SecretStore {
       await this.secrets.store(KEY_ALLOWED_USER_IDS, clean)
     }
     this.cached.allowedUserIds = clean
+    this.rebuildSensitiveIds()
   }
 
   async setForumChatId(value: string): Promise<void> {
@@ -78,6 +99,7 @@ export class SecretStore {
       await this.secrets.store(KEY_FORUM_CHAT_ID, clean)
     }
     this.cached.forumChatId = clean
+    this.rebuildSensitiveIds()
   }
 
   async setHookServerToken(value: string): Promise<void> {
@@ -95,7 +117,11 @@ export class SecretStore {
   }
 
   scrub(text: string): string {
-    return scrubSecrets(text, [this.cached.botToken, this.cached.hookServerToken])
+    return scrubSecrets(
+      text,
+      [this.cached.botToken, this.cached.hookServerToken],
+      this.cachedSensitiveIds,
+    )
   }
 
   onDidChange(listener: () => void): vscode.Disposable {

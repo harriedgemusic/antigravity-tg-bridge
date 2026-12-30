@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 import logging
 import os
 import re
 import sqlite3
+import stat
 import threading
 import time
 import uuid
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -33,24 +34,38 @@ from state import BridgeState, PendingChanges, PendingQuestion
 
 log = logging.getLogger(__name__)
 
-MARKDOWN_LINK_RE = re.compile(r"(?:!\[[^\]]*\]|\[[^\]]*\])\((file://[^)\s]+|/[^)\s]+)\)")
-EDIT_RESULT_RE = re.compile(
-    r"(?:Applied \d+ edits?|Made \d+ replacements?)(?:\s+[^\n(]*?)?\s+(?:in|to)\s+(.+?)\s*\(\+(\d+)/-(\d+)\s+lines?\)"
-)
-SUBAGENT_CREATED_RE = re.compile(
-    r'Created the following subagent:.*?"conversationId"\s*:\s*"([0-9a-fA-F-]{8,})"',
-    re.S,
-)
-_FENCE_LINE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
-_INLINE_CODE_RE = re.compile(r"(`+)(?!`)(?:(?!\1).)*?\1")
+_SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_SKIP_ARTIFACT_NAMES_FOLD = frozenset(n.casefold() for n in SKIP_ARTIFACT_NAMES)
+_SKIP_ARTIFACT_SUFFIXES_FOLD = tuple(s.casefold() for s in SKIP_ARTIFACT_SUFFIXES)
+_SKIP_TOP_DIRS_FOLD = frozenset({".system_generated", "scratch"})
+_TEMP_MEDIA_DIR_FOLD = ".tempmediastorage"
+
+_SUBAGENT_CREATED_MARKER = "Created the following subagent:"
+_SUBAGENT_CONVID_RE = re.compile(r'"conversationId"\s*:\s*"([0-9a-fA-F-]{8,128})"')
+_EDIT_PREFIX_RE = re.compile(r"(?:Applied \d+ edits?|Made \d+ replacements?)\b")
+_EDIT_SUFFIX_RE = re.compile(r"\s*\(\+(\d+)/-(\d+)\s+lines?\)")
+_EDIT_PREP_RE = re.compile(r"\s+(?:in|to)\s+")
 _PBTXT_QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 _ARCHIVED_PBTXT_RE = re.compile(r"\barchived\s*:\s*true\b")
+_UNSAFE_UI_CHARS_RE = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
 
 _SQLITE_IN_CHUNK_SIZE = 500
 _MAX_TRANSCRIPT_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MB per poll pass per transcript
+_MAX_REVERSE_TAIL_BYTES = 32 * 1024 * 1024  # 32 MB cap when tail-reading large transcripts
 _MAX_ARTIFACT_SCAN_MIN_AGE_SEC = 0.15
 _MAX_FULL_STEP_CACHE_FILES = 50
 _MAX_PBTXT_BYTES = 64 * 1024
+_MAX_ARCHIVED_CACHE_ENTRIES = 2000
+_MAX_QUESTION_OPTIONS = 20
+_MAX_OPTION_TEXT_LEN = 1000
+_MAX_QUESTION_TEXT_LEN = 4000
+_MAX_LINK_URL_LEN = 4096
+_MAX_EDIT_LINE_LEN = 4096
+_MAX_SUBAGENT_SEARCH_WINDOW = 4096
+_TRANSCRIPT_REL_SUFFIX = (".system_generated", "logs", "transcript.jsonl")
+_TRANSCRIPT_FULL_REL_SUFFIX = (".system_generated", "logs", "transcript_full.jsonl")
 
 _FULL_STEP_CACHE_LOCK = threading.Lock()
 _FULL_STEP_INDEX_CACHE: dict[str, dict[str, Any]] = {}
@@ -96,6 +111,258 @@ def _is_within_dir(path: Path, root: Path) -> bool:
         return False
 
 
+def _is_safe_conv_id(conv_id: str) -> bool:
+    if not isinstance(conv_id, str) or not conv_id:
+        return False
+    if "\x00" in conv_id or "/" in conv_id or "\\" in conv_id or ".." in conv_id:
+        return False
+    return bool(_SAFE_CONV_ID_RE.match(conv_id))
+
+
+def _sanitize_question_text(text: Any, max_len: int) -> str:
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    s = _UNSAFE_UI_CHARS_RE.sub("", raw).strip()
+    if len(s) > max_len:
+        s = s[: max(1, max_len - 1)].rstrip() + "…"
+    return s
+
+
+def _match_fence_open_str(line: str) -> tuple[str, int] | None:
+    i = 0
+    n = len(line)
+    while i < n and i < 3 and line[i] in (" ", "\t"):
+        i += 1
+    if i >= n or line[i] not in ("`", "~"):
+        return None
+    ch = line[i]
+    j = i
+    while j < n and line[j] == ch:
+        j += 1
+    run_len = j - i
+    if run_len >= 3:
+        return ch, run_len
+    return None
+
+
+def _is_fence_close_str(line: str, fence_char: str, fence_len: int) -> bool:
+    i = 0
+    n = len(line)
+    while i < n and i < 3 and line[i] in (" ", "\t"):
+        i += 1
+    j = i
+    while j < n and line[j] == fence_char:
+        j += 1
+    if (j - i) < fence_len:
+        return False
+    return not line[j:].strip(" \t")
+
+
+def _strip_inline_code_linear(line: str) -> str:
+    if "`" not in line:
+        return line
+    n = len(line)
+    runs: list[tuple[int, int]] = []
+    by_len: dict[int, list[int]] = {}
+    i = 0
+    while i < n:
+        start = line.find("`", i)
+        if start == -1:
+            break
+        end = start + 1
+        while end < n and line[end] == "`":
+            end += 1
+        r_idx = len(runs)
+        runs.append((start, end))
+        by_len.setdefault(end - start, []).append(r_idx)
+        i = end
+    if len(runs) < 2:
+        return line
+    out: list[str] = []
+    ptr_by_len: dict[int, int] = {}
+    cursor = 0
+    r = 0
+    num_runs = len(runs)
+    while r < num_runs:
+        s, e = runs[r]
+        run_len = e - s
+        positions = by_len[run_len]
+        p = ptr_by_len.get(run_len, 0)
+        while p < len(positions) and positions[p] <= r:
+            p += 1
+        ptr_by_len[run_len] = p
+        if p < len(positions):
+            close_r = positions[p]
+            out.append(line[cursor:s])
+            cursor = runs[close_r][1]
+            r = close_r + 1
+            ptr_by_len[run_len] = p + 1
+        else:
+            r += 1
+    if cursor == 0:
+        return line
+    out.append(line[cursor:])
+    return "".join(out)
+
+
+def _iter_markdown_links(text: str) -> list[str]:
+    links: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        open_br = text.find("[", pos)
+        if open_br == -1:
+            break
+        mid = text.find("]", open_br + 1)
+        if mid == -1:
+            break
+        if mid + 1 >= n or text[mid + 1] != "(":
+            pos = mid + 1
+            continue
+        url_start = mid + 2
+        if url_start >= n:
+            break
+        if text.startswith("file://", url_start):
+            min_len = 8
+        elif text[url_start] == "/":
+            min_len = 2
+        else:
+            pos = url_start
+            continue
+        end = url_start
+        while end < n:
+            ch = text[end]
+            if ch == ")" or ch.isspace():
+                break
+            end += 1
+        url_len = end - url_start
+        if end < n and text[end] == ")" and min_len <= url_len <= _MAX_LINK_URL_LEN:
+            links.append(text[url_start:end])
+        pos = max(end + 1, url_start)
+    return links
+
+
+def _extract_created_subagent_id(content: str) -> str | None:
+    idx = content.find(_SUBAGENT_CREATED_MARKER)
+    if idx == -1:
+        return None
+    start = idx + len(_SUBAGENT_CREATED_MARKER)
+    window = content[start : start + _MAX_SUBAGENT_SEARCH_WINDOW]
+    m = _SUBAGENT_CONVID_RE.search(window)
+    if not m:
+        return None
+    sub_id = m.group(1)
+    return sub_id if _is_safe_conv_id(sub_id) else None
+
+
+def _iter_edit_results(content: str) -> list[tuple[str, int, int]]:
+    results: list[tuple[str, int, int]] = []
+    if ("Applied " not in content and "Made " not in content) or "(+" not in content:
+        return results
+    for line in content.splitlines():
+        if len(line) > _MAX_EDIT_LINE_LEN:
+            continue
+        if ("Applied " not in line and "Made " not in line) or "(+" not in line:
+            continue
+        pos = 0
+        line_len = len(line)
+        while pos < line_len:
+            m_pre = _EDIT_PREFIX_RE.search(line, pos)
+            if not m_pre:
+                break
+            m_suf = _EDIT_SUFFIX_RE.search(line, m_pre.end())
+            if not m_suf:
+                break
+            middle = line[m_pre.end() : m_suf.start()]
+            m_prep = _EDIT_PREP_RE.search(middle)
+            if m_prep and "(" not in middle[: m_prep.start()]:
+                raw_path = middle[m_prep.end() :].strip()
+                if raw_path:
+                    add_n = _safe_int(m_suf.group(1), 0)
+                    rem_n = _safe_int(m_suf.group(2), 0)
+                    results.append((raw_path, add_n, rem_n))
+            pos = m_suf.end()
+    return results
+
+
+def _iter_json_strings(obj: Any):
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            yield cur
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
+def _iter_bounded_lines(
+    f: Any,
+    *,
+    max_lines: int | None = None,
+    max_line_bytes: int = _MAX_TRANSCRIPT_CHUNK_BYTES,
+):
+    count = 0
+    while max_lines is None or count < max_lines:
+        raw = f.readline(max_line_bytes + 1)
+        if not raw:
+            break
+        count += 1
+        if len(raw) > max_line_bytes and not raw.endswith(b"\n"):
+            while True:
+                more = f.readline(max_line_bytes)
+                if not more or more.endswith(b"\n"):
+                    break
+            continue
+        yield raw
+
+
+def _iter_lines_reverse_bounded(
+    f: Any,
+    file_size: int,
+    *,
+    chunk_size: int = _MAX_TRANSCRIPT_CHUNK_BYTES,
+    max_total_bytes: int = _MAX_REVERSE_TAIL_BYTES,
+):
+    pos = file_size
+    carry = b""
+    skip_oversized = False
+    bytes_read = 0
+    while pos > 0 and bytes_read < max_total_bytes:
+        read_len = min(chunk_size, pos)
+        pos -= read_len
+        f.seek(pos)
+        chunk = f.read(read_len)
+        if not chunk:
+            break
+        bytes_read += len(chunk)
+        data = chunk + carry
+        if skip_oversized:
+            nl = data.rfind(b"\n")
+            if nl == -1:
+                carry = b""
+                continue
+            data = data[:nl]
+            skip_oversized = False
+        lines = data.split(b"\n")
+        if pos > 0:
+            head = lines[0]
+            rest = lines[1:]
+            if len(head) > chunk_size:
+                carry = b""
+                skip_oversized = True
+            else:
+                carry = head
+        else:
+            rest = lines
+            carry = b""
+        for ln in reversed(rest):
+            if ln and len(ln) <= chunk_size:
+                yield ln
+    if pos == 0 and carry and not skip_oversized and len(carry) <= chunk_size:
+        yield carry
+
+
 def _safe_int(val: Any, default: int = 0) -> int:
     if isinstance(val, bool) or val is None:
         return default
@@ -138,24 +405,17 @@ def _strip_markdown_code(text: str) -> str:
     fence_len = 0
     for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         if not in_fence:
-            m = _FENCE_LINE_RE.match(line)
-            if m:
-                marker = m.group(1)
+            fence = _match_fence_open_str(line)
+            if fence is not None:
                 in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
+                fence_char, fence_len = fence
                 continue
-            out_lines.append(line)
-        else:
-            close_re = re.compile(
-                rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
-            )
-            if close_re.match(line):
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-    joined = "\n".join(out_lines)
-    return _INLINE_CODE_RE.sub("", joined)
+            out_lines.append(_strip_inline_code_linear(line))
+        elif _is_fence_close_str(line, fence_char, fence_len):
+            in_fence = False
+            fence_char = ""
+            fence_len = 0
+    return "\n".join(out_lines)
 
 
 def _parse_first_workspace_path(raw_uris: str) -> str | None:
@@ -171,12 +431,14 @@ def _parse_first_workspace_path(raw_uris: str) -> str | None:
         if not isinstance(uri, str) or not uri.strip():
             continue
         s = uri.strip()
+        if "\x00" in s:
+            continue
         if s.startswith("file://"):
             parsed = urlparse(s)
             if parsed.netloc and parsed.netloc.lower() != "localhost":
                 continue
             p = unquote(parsed.path).rstrip("/")
-            if p:
+            if p and "\x00" not in p:
                 return p
         elif s.startswith("/"):
             return s.rstrip("/")
@@ -440,6 +702,8 @@ def _parse_questions_arg(raw_questions: Any) -> list[dict[str, Any]]:
 
 
 def _normalize_local_path(uri_or_path: str) -> Path | None:
+    if not isinstance(uri_or_path, str) or "\x00" in uri_or_path:
+        return None
     s = uri_or_path.strip()
     if not s:
         return None
@@ -448,32 +712,56 @@ def _normalize_local_path(uri_or_path: str) -> Path | None:
         if parsed.netloc and parsed.netloc.lower() != "localhost":
             return None
         s = unquote(parsed.path)
-    if not s:
+    if not s or "\x00" in s:
         return None
-    p = Path(s)
     try:
+        p = Path(s)
         if p.exists() and p.is_file():
             return p
-    except OSError:
+    except (OSError, ValueError):
         return None
     return None
 
 
 def _resolve_non_strict(raw_path: str) -> str:
-    p = Path(raw_path)
-    if p.is_absolute():
-        try:
-            return str(p.resolve(strict=False))
-        except (OSError, RuntimeError):
-            return os.path.normpath(raw_path)
-    return os.path.normpath(raw_path)
-
-
-def _lookup_full_step(full_path: Path, step_index: int) -> dict[str, Any] | None:
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+        return ""
     try:
+        p = Path(raw_path)
+        if p.is_absolute():
+            return str(p.resolve(strict=False))
+        return os.path.normpath(raw_path)
+    except (OSError, RuntimeError, ValueError):
+        try:
+            return os.path.normpath(raw_path)
+        except (TypeError, ValueError):
+            return ""
+
+
+def _lookup_full_step(
+    full_path: Path,
+    step_index: int,
+    *,
+    brain_root: Path | None = None,
+) -> dict[str, Any] | None:
+    try:
+        if full_path.is_symlink():
+            return None
         resolved = full_path.resolve(strict=True)
+        if brain_root is not None:
+            brain_root_res = brain_root.resolve(strict=True)
+            rel = resolved.relative_to(brain_root_res)
+            if (
+                not _is_within_dir(resolved, brain_root_res)
+                or len(rel.parts) != 4
+                or not _is_safe_conv_id(rel.parts[0])
+                or rel.parts[1:] != _TRANSCRIPT_FULL_REL_SUFFIX
+            ):
+                return None
         st = resolved.stat()
-    except (OSError, RuntimeError):
+        if not stat.S_ISREG(st.st_mode):
+            return None
+    except (OSError, RuntimeError, ValueError):
         return None
 
     cache_key = str(resolved)
@@ -507,8 +795,8 @@ def _lookup_full_step(full_path: Path, step_index: int) -> dict[str, Any] | None
         with resolved.open("rb") as f:
             if known_offset is not None:
                 f.seek(known_offset)
-                raw_line = f.readline()
-                if raw_line:
+                raw_line = f.readline(_MAX_TRANSCRIPT_CHUNK_BYTES + 1)
+                if raw_line and len(raw_line) <= _MAX_TRANSCRIPT_CHUNK_BYTES:
                     try:
                         entry = json.loads(raw_line.decode("utf-8", errors="replace"))
                         if isinstance(entry, dict) and _coerce_step_index(entry.get("step_index")) == step_index:
@@ -516,33 +804,77 @@ def _lookup_full_step(full_path: Path, step_index: int) -> dict[str, Any] | None
                     except Exception:
                         pass
 
-            # Incrementally index any new complete lines strictly delimited by b"\n"
+            # Incrementally index new complete lines in bounded chunks
             f.seek(scan_start)
-            new_bytes = f.read()
-            last_nl = new_bytes.rfind(b"\n")
+            buf = b""
+            buf_offset = scan_start
+            read_pos = scan_start
+            in_oversized = False
             found_entry: dict[str, Any] | None = None
             new_offsets: dict[int, int] = {}
             new_scanned_offset = scan_start
-            if last_nl != -1:
-                complete = new_bytes[: last_nl + 1]
-                pos = scan_start
+            while True:
+                chunk = f.read(_MAX_TRANSCRIPT_CHUNK_BYTES)
+                if not chunk:
+                    break
+                chunk_start = read_pos
+                read_pos += len(chunk)
+                if in_oversized:
+                    nl = chunk.find(b"\n")
+                    if nl == -1:
+                        new_scanned_offset = read_pos
+                        continue
+                    chunk = chunk[nl + 1 :]
+                    chunk_start += nl + 1
+                    new_scanned_offset = chunk_start
+                    in_oversized = False
+                    buf = b""
+                    buf_offset = chunk_start
+                    if not chunk:
+                        continue
+                if not buf:
+                    buf_offset = chunk_start
+                data = buf + chunk
+                last_nl = data.rfind(b"\n")
+                if last_nl == -1:
+                    if len(data) > _MAX_TRANSCRIPT_CHUNK_BYTES:
+                        buf = b""
+                        in_oversized = True
+                        new_scanned_offset = read_pos
+                    else:
+                        buf = data
+                    continue
+                complete = data[: last_nl + 1]
+                rem = data[last_nl + 1 :]
+                seg_pos = buf_offset
                 for seg in complete.split(b"\n")[:-1]:
                     raw_len = len(seg) + 1
-                    line_s = seg.decode("utf-8", errors="replace").strip()
-                    if line_s:
-                        try:
-                            obj = json.loads(line_s)
-                        except Exception:
-                            pos += raw_len
-                            continue
-                        if isinstance(obj, dict):
-                            idx = _coerce_step_index(obj.get("step_index"))
-                            if idx is not None:
-                                new_offsets[idx] = pos
-                                if idx == step_index:
-                                    found_entry = obj
-                    pos += raw_len
-                new_scanned_offset = pos
+                    if raw_len <= _MAX_TRANSCRIPT_CHUNK_BYTES:
+                        line_s = seg.decode("utf-8", errors="replace").strip()
+                        if line_s:
+                            try:
+                                obj = json.loads(line_s)
+                            except Exception:
+                                obj = None
+                            if isinstance(obj, dict):
+                                idx = _coerce_step_index(obj.get("step_index"))
+                                if idx is not None:
+                                    new_offsets[idx] = seg_pos
+                                    if idx == step_index:
+                                        found_entry = obj
+                                        seg_pos += raw_len
+                                        break
+                    seg_pos += raw_len
+                new_scanned_offset = seg_pos
+                if found_entry is not None:
+                    break
+                if len(rem) > _MAX_TRANSCRIPT_CHUNK_BYTES:
+                    buf = b""
+                    in_oversized = True
+                    new_scanned_offset = read_pos
+                else:
+                    buf = rem
+                    buf_offset = seg_pos
 
         with _FULL_STEP_CACHE_LOCK:
             cur = _FULL_STEP_INDEX_CACHE.get(cache_key)
@@ -604,18 +936,17 @@ def _read_transcript_chunk(
 
 def _has_user_input_json(transcript_path: Path, max_lines: int = 25) -> bool:
     try:
-        with transcript_path.open("r", encoding="utf-8", errors="replace") as f:
-            for _ in range(max_lines):
-                line = f.readline()
-                if not line:
-                    break
+        with transcript_path.open("rb") as f:
+            for raw in _iter_bounded_lines(f, max_lines=max_lines):
+                if b"USER_INPUT" not in raw:
+                    continue
                 try:
-                    obj = json.loads(line)
+                    obj = json.loads(raw.decode("utf-8", errors="replace"))
                 except Exception:
                     continue
                 if isinstance(obj, dict) and obj.get("type") == "USER_INPUT":
                     return True
-    except OSError:
+    except (OSError, ValueError):
         return False
     return False
 
@@ -641,7 +972,10 @@ class TranscriptWatcher:
         self._pending_repoll = False
         self._consecutive_cap_hits = 0
         self._poll_lock = asyncio.Lock()
+        self._cache_lock = threading.Lock()
         self._title_cache: dict[str, tuple[int, str]] = {}
+        self._archived_cache: OrderedDict[str, tuple[int, int, int, bool]] = OrderedDict()
+        self._ann_dir_cache: tuple[int, int, int, Path] | None = None
         # Accumulate edit_file/write_file changes per conversation until final reply of the turn
         self._pending_edits: dict[str, dict[str, dict[str, Any]]] = {}
         self._edit_flush_step: dict[str, int] = {}
@@ -681,36 +1015,108 @@ class TranscriptWatcher:
         except Exception:
             pass
 
+    def _resolve_conv_transcript(self, conv_id: str) -> Path | None:
+        if not _is_safe_conv_id(conv_id):
+            return None
+        try:
+            brain_root = self.cfg.brain_dir.resolve(strict=True)
+            conv_candidate = brain_root / conv_id
+            sys_dir = conv_candidate / ".system_generated"
+            logs_dir = sys_dir / "logs"
+            t_candidate = logs_dir / "transcript.jsonl"
+            if (
+                conv_candidate.is_symlink()
+                or sys_dir.is_symlink()
+                or logs_dir.is_symlink()
+                or t_candidate.is_symlink()
+            ):
+                return None
+            t_res = t_candidate.resolve(strict=True)
+            rel = t_res.relative_to(brain_root)
+            if (
+                not _is_within_dir(t_res, brain_root)
+                or len(rel.parts) != 4
+                or rel.parts[0] != conv_id
+                or rel.parts[1:] != _TRANSCRIPT_REL_SUFFIX
+                or not t_res.is_file()
+            ):
+                return None
+            return t_res
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+    def _resolve_verified_conv_dir(
+        self, transcript_path: Path, brain_root: Path
+    ) -> Path | None:
+        try:
+            conv_dir = transcript_path.parents[2].resolve(strict=True)
+        except (IndexError, OSError, RuntimeError, ValueError):
+            return None
+        if (
+            conv_dir.parent != brain_root
+            or not _is_safe_conv_id(conv_dir.name)
+            or not conv_dir.is_dir()
+        ):
+            return None
+        return conv_dir
+
     def _find_transcripts(self, limit: int | None = 25) -> list[Path]:
         if limit is not None and limit <= 0:
             return []
         try:
-            brain_root = self.cfg.brain_dir.resolve()
-        except (OSError, RuntimeError):
+            brain_root = self.cfg.brain_dir.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
             return []
         if not brain_root.is_dir():
             return []
-        candidates: list[tuple[int, Path]] = []
+        candidates: list[tuple[int, Path, str]] = []
         try:
-            for entry in brain_root.iterdir():
-                if not entry.is_dir():
-                    continue
-                t = entry / ".system_generated" / "logs" / "transcript.jsonl"
-                try:
-                    t_res = t.resolve(strict=True)
-                    if not _is_within_dir(t_res, brain_root):
+            with os.scandir(brain_root) as it:
+                for entry in it:
+                    name = entry.name
+                    if not _is_safe_conv_id(name):
                         continue
-                    if not t_res.is_file():
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        entry_path = entry.path
+                        sys_path = os.path.join(entry_path, ".system_generated")
+                        sys_st = os.lstat(sys_path)
+                        if not stat.S_ISDIR(sys_st.st_mode):
+                            continue
+                        logs_path = os.path.join(sys_path, "logs")
+                        logs_st = os.lstat(logs_path)
+                        if not stat.S_ISDIR(logs_st.st_mode):
+                            continue
+                        t_path_str = os.path.join(logs_path, "transcript.jsonl")
+                        t_st = os.lstat(t_path_str)
+                        if not stat.S_ISREG(t_st.st_mode):
+                            continue
+                        candidates.append((t_st.st_mtime_ns, Path(t_path_str), name))
+                    except (OSError, ValueError):
                         continue
-                    candidates.append((t_res.stat().st_mtime_ns, t_res))
-                except (OSError, RuntimeError):
-                    pass
-        except PermissionError:
+        except (OSError, PermissionError):
             return []
         candidates.sort(key=lambda x: x[0], reverse=True)
-        if limit is not None:
-            candidates = candidates[:limit]
-        return [p for _, p in candidates]
+        out: list[Path] = []
+        for _, t_path, conv_name in candidates:
+            try:
+                t_res = t_path.resolve(strict=True)
+                rel = t_res.relative_to(brain_root)
+                if (
+                    not _is_within_dir(t_res, brain_root)
+                    or len(rel.parts) != 4
+                    or rel.parts[0] != conv_name
+                    or rel.parts[1:] != _TRANSCRIPT_REL_SUFFIX
+                    or not t_res.is_file()
+                ):
+                    continue
+                out.append(t_res)
+                if limit is not None and len(out) >= limit:
+                    break
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return out
 
     def _conv_id_from_transcript(self, transcript_path: Path) -> str:
         # .../<brain>/<conv_id>/.system_generated/logs/transcript.jsonl
@@ -727,19 +1133,18 @@ class TranscriptWatcher:
             return cached[1]
         title = conv_id[:8]
         try:
-            with transcript_path.open("r", encoding="utf-8", errors="replace") as f:
-                for _ in range(15):
-                    line = f.readline()
-                    if not line:
-                        break
+            with transcript_path.open("rb") as f:
+                for raw in _iter_bounded_lines(f, max_lines=15):
+                    if b"USER_INPUT" not in raw:
+                        continue
                     try:
-                        obj = json.loads(line)
+                        obj = json.loads(raw.decode("utf-8", errors="replace"))
                     except Exception:
                         continue
                     if isinstance(obj, dict) and obj.get("type") == "USER_INPUT" and obj.get("content"):
                         title = extract_user_request_title(str(obj["content"]), max_len=48)
                         break
-        except Exception:
+        except (OSError, ValueError):
             pass
         if conv_id in self._title_cache:
             self._title_cache.pop(conv_id, None)
@@ -819,11 +1224,10 @@ class TranscriptWatcher:
                     f"ORDER BY {order_col}"
                 )
                 for row in conn.execute(sql):
+                    ws_path = _parse_first_workspace_path(str(row[2] or ""))
+                    if not ws_path or ws_path.rstrip("/") != target_pp:
+                        continue
                     meta = self._row_to_meta(row)
-                    if not meta.workspace_path:
-                        continue
-                    if meta.workspace_path.rstrip("/") != target_pp:
-                        continue
                     if not include_archived and meta.archived:
                         continue
                     out.append(meta)
@@ -836,31 +1240,86 @@ class TranscriptWatcher:
         return out
 
     def get_conversation_title(self, conv_id: str) -> str:
+        if not _is_safe_conv_id(conv_id):
+            return "Antigravity"
         meta = self.get_conversation_meta(conv_id)
         if meta and meta.title:
             return meta.title
-        t = self.cfg.brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
-        if t.is_file():
-            return self._get_conv_title(t.resolve())
-        return conv_id[:8] if conv_id else "Antigravity"
+        t_res = self._resolve_conv_transcript(conv_id)
+        if t_res is not None:
+            return self._get_conv_title(t_res)
+        return conv_id[:8]
+
+    def _get_resolved_annotations_dir(self) -> Path | None:
+        ann_candidate = self.cfg.data_dir / "annotations"
+        try:
+            raw_st = os.lstat(ann_candidate)
+            if not stat.S_ISLNK(raw_st.st_mode):
+                if not stat.S_ISDIR(raw_st.st_mode):
+                    return None
+                with self._cache_lock:
+                    cached = self._ann_dir_cache
+                    if (
+                        cached is not None
+                        and cached[0] == raw_st.st_dev
+                        and cached[1] == raw_st.st_ino
+                        and cached[2] == raw_st.st_mtime_ns
+                    ):
+                        return cached[3]
+                ann_dir = ann_candidate.resolve(strict=True)
+                with self._cache_lock:
+                    self._ann_dir_cache = (
+                        raw_st.st_dev,
+                        raw_st.st_ino,
+                        raw_st.st_mtime_ns,
+                        ann_dir,
+                    )
+                return ann_dir
+            ann_dir = ann_candidate.resolve(strict=True)
+            return ann_dir if ann_dir.is_dir() else None
+        except (OSError, RuntimeError, ValueError):
+            return None
 
     def _is_conv_archived(self, conv_id: str) -> bool:
-        if not conv_id or "/" in conv_id or "\\" in conv_id or ".." in conv_id:
+        if not _is_safe_conv_id(conv_id):
+            return False
+        ann_dir = self._get_resolved_annotations_dir()
+        if ann_dir is None:
             return False
         try:
-            ann_dir = (self.cfg.data_dir / "annotations").resolve(strict=True)
-            pb_path = (ann_dir / f"{conv_id}.pbtxt").resolve(strict=True)
-        except (OSError, RuntimeError):
+            pb_candidate = ann_dir / f"{conv_id}.pbtxt"
+            pb_st = os.lstat(pb_candidate)
+            if stat.S_ISLNK(pb_st.st_mode) or not stat.S_ISREG(pb_st.st_mode):
+                return False
+            if not _is_within_dir(pb_candidate, ann_dir):
+                return False
+        except FileNotFoundError:
+            with self._cache_lock:
+                self._archived_cache.pop(conv_id, None)
             return False
-        if not _is_within_dir(pb_path, ann_dir) or not pb_path.is_file():
+        except (OSError, RuntimeError, ValueError):
             return False
+
+        sig = (pb_st.st_ino, pb_st.st_mtime_ns, pb_st.st_size)
+        with self._cache_lock:
+            cached = self._archived_cache.get(conv_id)
+            if cached is not None and cached[:3] == sig:
+                self._archived_cache.move_to_end(conv_id)
+                return cached[3]
+
         try:
-            with pb_path.open("r", encoding="utf-8", errors="replace") as f:
+            with pb_candidate.open("r", encoding="utf-8", errors="replace") as f:
                 raw = f.read(_MAX_PBTXT_BYTES)
-        except OSError:
+        except (OSError, ValueError):
             return False
         stripped = _PBTXT_QUOTED_STR_RE.sub('""', raw)
-        return bool(_ARCHIVED_PBTXT_RE.search(stripped))
+        archived = bool(_ARCHIVED_PBTXT_RE.search(stripped))
+        with self._cache_lock:
+            self._archived_cache[conv_id] = (sig[0], sig[1], sig[2], archived)
+            self._archived_cache.move_to_end(conv_id)
+            while len(self._archived_cache) > _MAX_ARCHIVED_CACHE_ENTRIES:
+                self._archived_cache.popitem(last=False)
+        return archived
 
     def _row_to_meta(self, row: tuple[Any, ...]) -> ConversationMeta:
         (
@@ -977,6 +1436,16 @@ class TranscriptWatcher:
             if project_name and len(project_name) >= 1
             else None
         )
+        use_byte_prefilter = (
+            (not target_pp or (target_pp.isascii() and "\\" not in target_pp))
+            and (not project_name or (project_name.isascii() and "\\" not in project_name))
+        )
+        pp_bytes = target_pp.encode("ascii") if (use_byte_prefilter and target_pp) else b""
+        pn_bytes = (
+            (b"/" + project_name.encode("ascii"))
+            if (use_byte_prefilter and project_name)
+            else b""
+        )
 
         best: ConversationInfo | None = None
         best_score = 0
@@ -995,22 +1464,33 @@ class TranscriptWatcher:
                     score += 1
 
             try:
-                with c.transcript_path.open("r", encoding="utf-8", errors="replace") as f:
-                    for idx, line in enumerate(f):
-                        if idx > 150:
-                            break
+                with c.transcript_path.open("rb") as f:
+                    for idx, raw in enumerate(_iter_bounded_lines(f, max_lines=151)):
+                        if use_byte_prefilter:
+                            if not (
+                                (pp_bytes and pp_bytes in raw)
+                                or (pn_bytes and pn_bytes in raw)
+                            ):
+                                continue
                         try:
-                            obj = json.loads(line)
+                            obj = json.loads(raw.decode("utf-8", errors="replace"))
                         except Exception:
                             continue
                         if not isinstance(obj, dict):
                             continue
                         tcs = obj.get("tool_calls")
                         if isinstance(tcs, list) and tcs:
-                            tc_blob = json.dumps(tcs, ensure_ascii=False)
-                            if pp_re and pp_re.search(tc_blob):
+                            hit_pp = False
+                            hit_pn = False
+                            for s in _iter_json_strings(tcs):
+                                if pp_re and pp_re.search(s):
+                                    hit_pp = True
+                                    break
+                                if not hit_pn and pn_re and pn_re.search(s):
+                                    hit_pn = True
+                            if hit_pp:
                                 score += 10 if idx < 25 else 3
-                            elif pn_re and pn_re.search(tc_blob):
+                            elif hit_pn:
                                 score += 6 if idx < 25 else 2
                         elif obj.get("type") == "USER_INPUT":
                             uc = str(obj.get("content") or "")
@@ -1018,7 +1498,7 @@ class TranscriptWatcher:
                                 score += 15
                             elif pn_re and pn_re.search(uc):
                                 score += 8
-            except OSError:
+            except (OSError, ValueError):
                 continue
             if score > best_score:
                 best_score = score
@@ -1028,7 +1508,7 @@ class TranscriptWatcher:
 
     def find_window_for_conversation(self, conv_id: str, windows: list[Any]) -> Any | None:
         """Match a conversation UUID to the best open IDE window by project path/name."""
-        if not windows:
+        if not windows or not _is_safe_conv_id(conv_id):
             return None
 
         # Prefer authoritative workspace metadata from conversation_summaries.db
@@ -1053,28 +1533,26 @@ class TranscriptWatcher:
             if best_meta_win is not None:
                 return best_meta_win
 
-        t = self.cfg.brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
-        if not t.is_file():
+        t_res = self._resolve_conv_transcript(conv_id)
+        if t_res is None:
             return None
 
         blobs: list[str] = []
         try:
-            with t.resolve().open("r", encoding="utf-8", errors="replace") as f:
-                for idx, line in enumerate(f):
-                    if idx > 120:
-                        break
+            with t_res.open("rb") as f:
+                for raw in _iter_bounded_lines(f, max_lines=121):
                     try:
-                        obj = json.loads(line)
+                        obj = json.loads(raw.decode("utf-8", errors="replace"))
                     except Exception:
                         continue
                     if not isinstance(obj, dict):
                         continue
                     tcs = obj.get("tool_calls")
                     if isinstance(tcs, list) and tcs:
-                        blobs.append(json.dumps(tcs, ensure_ascii=False))
+                        blobs.extend(_iter_json_strings(tcs))
                     elif obj.get("type") == "USER_INPUT" and obj.get("content"):
                         blobs.append(str(obj["content"]))
-        except OSError:
+        except (OSError, ValueError):
             return None
         full_blob = "\n".join(blobs)
         if not full_blob:
@@ -1099,18 +1577,76 @@ class TranscriptWatcher:
                 best_win = w
         return best_win
 
+    @staticmethod
+    def _extract_history_candidate(entry: dict[str, Any]) -> tuple[str, str, int, bool] | None:
+        if entry.get("status") != "DONE":
+            return None
+        src = entry.get("source")
+        etype = entry.get("type")
+        step_idx = _safe_int(entry.get("step_index"), -1)
+        if src == "USER_EXPLICIT" and etype == "USER_INPUT":
+            text = extract_user_request_text(str(entry.get("content") or ""))
+            if text:
+                return ("user", text, step_idx, False)
+        elif src == "MODEL" and etype == "PLANNER_RESPONSE":
+            truncated = entry.get("truncated_fields")
+            needs_full = isinstance(truncated, list) and "content" in truncated and step_idx >= 0
+            text = str(entry.get("content") or "").strip()
+            if text or needs_full:
+                return ("assistant", text, step_idx, needs_full)
+        return None
+
     def get_last_messages(self, conv_id: str, count: int = 5) -> list[ChatHistoryMessage]:
         """Return the last `count` user/assistant messages from a conversation transcript."""
-        t = self.cfg.brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
-        if not t.is_file():
+        if count <= 0 or not _is_safe_conv_id(conv_id):
             return []
-        t_res = t.resolve()
+        t_res = self._resolve_conv_transcript(conv_id)
+        if t_res is None:
+            return []
         full_path = t_res.with_name("transcript_full.jsonl")
-        msgs: list[ChatHistoryMessage] = []
         try:
-            with t_res.open("r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line = line.strip()
+            brain_root = self.cfg.brain_dir.resolve(strict=True)
+            st_size = t_res.stat().st_size
+        except (OSError, RuntimeError, ValueError):
+            return []
+
+        try:
+            if st_size > _MAX_TRANSCRIPT_CHUNK_BYTES:
+                rev_msgs: list[ChatHistoryMessage] = []
+                with t_res.open("rb") as f:
+                    for raw in _iter_lines_reverse_bounded(f, st_size):
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        try:
+                            entry = json.loads(line)
+                        except Exception:
+                            continue
+                        if not isinstance(entry, dict):
+                            continue
+                        cand = self._extract_history_candidate(entry)
+                        if cand is None:
+                            continue
+                        role, text, step_idx, needs_full = cand
+                        if needs_full:
+                            full_entry = _lookup_full_step(
+                                full_path, step_idx, brain_root=brain_root
+                            )
+                            if full_entry:
+                                text = str(full_entry.get("content") or "").strip()
+                        if text:
+                            rev_msgs.append(
+                                ChatHistoryMessage(role=role, text=text, step_index=step_idx)
+                            )
+                            if len(rev_msgs) >= count:
+                                break
+                rev_msgs.reverse()
+                return rev_msgs
+
+            selected: deque[tuple[str, str, int, bool]] = deque(maxlen=count)
+            with t_res.open("rb") as f:
+                for raw in _iter_bounded_lines(f):
+                    line = raw.decode("utf-8", errors="replace").strip()
                     if not line:
                         continue
                     try:
@@ -1119,49 +1655,30 @@ class TranscriptWatcher:
                         continue
                     if not isinstance(entry, dict):
                         continue
-                    src = entry.get("source")
-                    etype = entry.get("type")
-                    status = entry.get("status")
-                    if status != "DONE":
-                        continue
-
-                    step_idx = _safe_int(entry.get("step_index"), -1)
-                    if src == "USER_EXPLICIT" and etype == "USER_INPUT":
-                        text = extract_user_request_text(str(entry.get("content") or ""))
-                        if text:
-                            msgs.append(
-                                ChatHistoryMessage(
-                                    role="user",
-                                    text=text,
-                                    step_index=step_idx,
-                                )
-                            )
-                    elif src == "MODEL" and etype == "PLANNER_RESPONSE":
-                        truncated = entry.get("truncated_fields")
-                        if isinstance(truncated, list) and "content" in truncated and step_idx >= 0:
-                            full_entry = _lookup_full_step(full_path, step_idx)
-                            if full_entry:
-                                entry = full_entry
-                        text = str(entry.get("content") or "").strip()
-                        if text:
-                            msgs.append(
-                                ChatHistoryMessage(
-                                    role="assistant",
-                                    text=text,
-                                    step_index=step_idx,
-                                )
-                            )
+                    cand = self._extract_history_candidate(entry)
+                    if cand is not None:
+                        selected.append(cand)
         except Exception as exc:
             log.warning("Failed reading last messages for %s: %s", conv_id, exc)
             return []
-        return msgs[-count:]
+
+        msgs: list[ChatHistoryMessage] = []
+        for role, text, step_idx, needs_full in selected:
+            if needs_full:
+                full_entry = _lookup_full_step(full_path, step_idx, brain_root=brain_root)
+                if full_entry:
+                    text = str(full_entry.get("content") or "").strip()
+            if text:
+                msgs.append(ChatHistoryMessage(role=role, text=text, step_index=step_idx))
+        return msgs
 
     def get_conversation_context_stats(self, conv_id: str) -> dict[str, Any] | None:
         """Read latest model context token counts and turn stats from transcript.jsonl."""
-        t = self.cfg.brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
-        if not t.is_file():
+        if not _is_safe_conv_id(conv_id):
             return None
-        t_res = t.resolve()
+        t_res = self._resolve_conv_transcript(conv_id)
+        if t_res is None:
+            return None
         model = ""
         input_tokens = 0
         cache_read_tokens = 0
@@ -1172,9 +1689,9 @@ class TranscriptWatcher:
         total_steps = 0
         try:
             transcript_bytes = t_res.stat().st_size
-            with t_res.open("r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line = line.strip()
+            with t_res.open("rb") as f:
+                for raw in _iter_bounded_lines(f):
+                    line = raw.decode("utf-8", errors="replace").strip()
                     if not line:
                         continue
                     try:
@@ -1221,13 +1738,13 @@ class TranscriptWatcher:
 
     @staticmethod
     def _name_should_skip(name: str) -> bool:
-        if name in SKIP_ARTIFACT_NAMES:
+        name_fold = name.casefold()
+        if name_fold in _SKIP_ARTIFACT_NAMES_FOLD:
             return True
-        name_lower = name.lower()
-        for suf in SKIP_ARTIFACT_SUFFIXES:
-            if name_lower.endswith(suf):
+        for suf in _SKIP_ARTIFACT_SUFFIXES_FOLD:
+            if name_fold.endswith(suf):
                 return True
-        if ".resolved." in name_lower:
+        if ".resolved." in name_fold:
             return True
         return False
 
@@ -1235,9 +1752,9 @@ class TranscriptWatcher:
     def _parts_should_skip(parts: tuple[str, ...], allow_temp_media: bool) -> bool:
         if not parts:
             return True
-        if parts[0] in {".system_generated", "scratch"}:
+        if parts[0].casefold() in _SKIP_TOP_DIRS_FOLD:
             return True
-        if ".tempmediaStorage" in parts and not allow_temp_media:
+        if not allow_temp_media and any(p.casefold() == _TEMP_MEDIA_DIR_FOLD for p in parts):
             return True
         return False
 
@@ -1252,7 +1769,7 @@ class TranscriptWatcher:
         try:
             conv_root = conv_dir.resolve()
             resolved = path.resolve(strict=True)
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             return True
         if not resolved.is_file():
             return True
@@ -1298,7 +1815,7 @@ class TranscriptWatcher:
         try:
             conv_root = conv_dir.resolve()
             p_res = p.resolve(strict=True)
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             return None
         if not _is_within_dir(p_res, conv_root):
             return None
@@ -1310,6 +1827,81 @@ class TranscriptWatcher:
             return None
         return (p_res, sig)
 
+    def _scan_conv_artifacts_entries(
+        self,
+        conv_dir: Path,
+        *,
+        send_temp_media: bool,
+        min_age_sec: float = 0.0,
+        with_sigs: bool = True,
+    ) -> list[tuple[Path, str]]:
+        try:
+            conv_root = conv_dir.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return []
+        if not conv_root.is_dir():
+            return []
+        now = time.time() if min_age_sec > 0.0 else 0.0
+        out: list[tuple[Path, str]] = []
+        seen: set[Path] = set()
+        stack: list[tuple[Path, tuple[str, ...]]] = [(conv_root, ())]
+        while stack:
+            cur_dir, rel_parts = stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        try:
+                            if entry.is_symlink():
+                                # Only validate symlinks through the strict containment check
+                                p = Path(entry.path)
+                                if self._should_skip_artifact(
+                                    p, conv_root, send_temp_media=send_temp_media
+                                ):
+                                    continue
+                                p_res = p.resolve(strict=True)
+                                if p_res in seen:
+                                    continue
+                                st = p_res.stat()
+                                if not stat.S_ISREG(st.st_mode):
+                                    continue
+                                if min_age_sec > 0.0 and 0.0 <= (now - st.st_mtime) < min_age_sec:
+                                    continue
+                                seen.add(p_res)
+                                sig = f"{int(st.st_mtime_ns)}:{st.st_size}" if with_sigs else ""
+                                out.append((p_res, sig))
+                                continue
+
+                            if entry.is_dir(follow_symlinks=False):
+                                name_fold = name.casefold()
+                                if not rel_parts and name_fold in _SKIP_TOP_DIRS_FOLD:
+                                    continue
+                                if not send_temp_media and name_fold == _TEMP_MEDIA_DIR_FOLD:
+                                    continue
+                                stack.append((Path(entry.path), rel_parts + (name,)))
+                                continue
+
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            if self._name_should_skip(name):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            if not stat.S_ISREG(st.st_mode):
+                                continue
+                            if min_age_sec > 0.0 and 0.0 <= (now - st.st_mtime) < min_age_sec:
+                                continue
+                            p_res = Path(entry.path)
+                            if p_res in seen:
+                                continue
+                            seen.add(p_res)
+                            sig = f"{int(st.st_mtime_ns)}:{st.st_size}" if with_sigs else ""
+                            out.append((p_res, sig))
+                        except (OSError, RuntimeError, ValueError):
+                            continue
+            except (OSError, PermissionError):
+                continue
+        return out
+
     def _iter_conv_artifacts(
         self,
         conv_dir: Path,
@@ -1317,34 +1909,15 @@ class TranscriptWatcher:
         send_temp_media: bool | None = None,
     ) -> list[Path]:
         allow_temp = self.state.send_temp_media if send_temp_media is None else send_temp_media
-        try:
-            conv_root = conv_dir.resolve(strict=True)
-        except (OSError, RuntimeError):
-            return []
-        if not conv_root.is_dir():
-            return []
-        found: list[Path] = []
-        seen: set[Path] = set()
-        for root, dirs, files in os.walk(conv_root, followlinks=False):
-            # Prune heavy/internal dirs early
-            dirs[:] = [
-                d
-                for d in dirs
-                if d not in {".system_generated", "scratch"}
-                and (d != ".tempmediaStorage" or allow_temp)
-            ]
-            for fn in files:
-                p = Path(root) / fn
-                if self._should_skip_artifact(p, conv_root, send_temp_media=allow_temp):
-                    continue
-                try:
-                    p_res = p.resolve(strict=True)
-                except (OSError, RuntimeError):
-                    continue
-                if p_res not in seen:
-                    seen.add(p_res)
-                    found.append(p_res)
-        return found
+        return [
+            p
+            for p, _ in self._scan_conv_artifacts_entries(
+                conv_dir,
+                send_temp_media=allow_temp,
+                min_age_sec=0.0,
+                with_sigs=False,
+            )
+        ]
 
     def _scan_conv_artifacts_with_sigs(
         self,
@@ -1352,19 +1925,12 @@ class TranscriptWatcher:
         send_temp_media: bool,
         min_age_sec: float = _MAX_ARTIFACT_SCAN_MIN_AGE_SEC,
     ) -> list[tuple[Path, str]]:
-        now = time.time()
-        out: list[tuple[Path, str]] = []
-        for art in self._iter_conv_artifacts(conv_dir, send_temp_media=send_temp_media):
-            try:
-                st = art.stat()
-            except OSError:
-                continue
-            age = now - st.st_mtime
-            if min_age_sec > 0.0 and 0.0 <= age < min_age_sec:
-                continue
-            sig = f"{int(st.st_mtime_ns)}:{st.st_size}"
-            out.append((art, sig))
-        return out
+        return self._scan_conv_artifacts_entries(
+            conv_dir,
+            send_temp_media=send_temp_media,
+            min_age_sec=min_age_sec,
+            with_sigs=True,
+        )
 
     def _snapshot_seed_inputs(self) -> tuple[set[str], set[str], bool]:
         with self.state._lock:
@@ -1384,22 +1950,33 @@ class TranscriptWatcher:
     ) -> tuple[dict[str, int], dict[str, str]]:
         offsets: dict[str, int] = {}
         artifacts: dict[str, str] = {}
+        try:
+            brain_root = self.cfg.brain_dir.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return offsets, artifacts
         for t in self._find_transcripts(limit=limit):
-            t_res = t.resolve()
+            try:
+                t_res = t.resolve(strict=True)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            conv_dir = self._resolve_verified_conv_dir(t_res, brain_root)
+            if conv_dir is None:
+                continue
             key = str(t_res)
             if advance_existing or key not in existing_offsets:
                 try:
                     offsets[key] = t_res.stat().st_size
                 except OSError:
                     pass
-            conv_dir = t_res.parents[2]
-            for art in self._iter_conv_artifacts(conv_dir, send_temp_media=send_temp_media):
+            for art, sig in self._scan_conv_artifacts_entries(
+                conv_dir,
+                send_temp_media=send_temp_media,
+                min_age_sec=0.0,
+                with_sigs=True,
+            ):
                 ap = str(art)
                 if advance_existing or ap not in existing_artifacts:
-                    try:
-                        artifacts[ap] = self._artifact_sig(art)
-                    except OSError:
-                        pass
+                    artifacts[ap] = sig
         return offsets, artifacts
 
     def collect_seed_updates(
@@ -1506,32 +2083,46 @@ class TranscriptWatcher:
 
     def _snapshot_conv_state(self, conv_id: str) -> dict[str, Any]:
         ck_suffix = f":{conv_id}"
-        ck_states: dict[str, tuple[bool, Any]] = {}
-        for k, v in self.state.checklist_messages.items():
-            if k.endswith(ck_suffix):
-                ck_states[k] = ("turn_closed" in v, v.get("turn_closed"))
-        has_sub = conv_id in self.state.subagent_topics
-        sub_has_reported = False
-        sub_reported: Any = None
-        if has_sub:
-            sub_info = self.state.subagent_topics[conv_id]
-            sub_has_reported = "reported_parent" in sub_info
-            sub_reported = sub_info.get("reported_parent")
+        with self.state._lock:
+            ck_states: dict[str, tuple[bool, Any]] = {
+                k: ("turn_closed" in v, v.get("turn_closed"))
+                for k, v in self.state.checklist_messages.items()
+                if k.endswith(ck_suffix)
+            }
+            has_sub = conv_id in self.state.subagent_topics
+            sub_has_reported = False
+            sub_reported: Any = None
+            if has_sub:
+                sub_info = self.state.subagent_topics[conv_id]
+                sub_has_reported = "reported_parent" in sub_info
+                sub_reported = sub_info.get("reported_parent")
         buf_prefix = f"{conv_id}:"
         step_bufs = {
-            k: copy.deepcopy(v)
+            k: {
+                **v,
+                "tool_lines": list(v["tool_lines"]),
+                "result_lines": list(v["result_lines"]),
+            }
             for k, v in self._step_buffers.items()
             if k.startswith(buf_prefix)
         }
         active_sid = self._active_step_id.get(conv_id)
         if active_sid and active_sid in self._step_buffers and active_sid not in step_bufs:
-            step_bufs[active_sid] = copy.deepcopy(self._step_buffers[active_sid])
+            abuf = self._step_buffers[active_sid]
+            step_bufs[active_sid] = {
+                **abuf,
+                "tool_lines": list(abuf["tool_lines"]),
+                "result_lines": list(abuf["result_lines"]),
+            }
+        ts = self._turn_steps.get(conv_id)
+        pe = self._pending_edits.get(conv_id)
+        ps = self._pending_subagents.get(conv_id)
         return {
             "has_active_step_id": conv_id in self._active_step_id,
             "active_step_id": active_sid,
             "step_buffers": step_bufs,
             "has_turn_steps": conv_id in self._turn_steps,
-            "turn_steps": copy.deepcopy(self._turn_steps.get(conv_id)),
+            "turn_steps": list(ts) if ts is not None else None,
             "has_turn_ids": conv_id in self._turn_ids,
             "turn_ids": self._turn_ids.get(conv_id),
             "has_turn_counts": conv_id in self._turn_counts,
@@ -1539,11 +2130,15 @@ class TranscriptWatcher:
             "has_turn_step_num": conv_id in self._turn_step_num,
             "turn_step_num": self._turn_step_num.get(conv_id),
             "has_pending_edits": conv_id in self._pending_edits,
-            "pending_edits": copy.deepcopy(self._pending_edits.get(conv_id)),
+            "pending_edits": (
+                {pk: dict(pv) for pk, pv in pe.items()} if pe is not None else None
+            ),
             "has_edit_flush_step": conv_id in self._edit_flush_step,
             "edit_flush_step": self._edit_flush_step.get(conv_id),
             "has_pending_subagents": conv_id in self._pending_subagents,
-            "pending_subagents": copy.deepcopy(self._pending_subagents.get(conv_id)),
+            "pending_subagents": (
+                [dict(item) for item in ps] if ps is not None else None
+            ),
             "ck_states": ck_states,
             "has_sub": has_sub,
             "sub_has_reported": sub_has_reported,
@@ -1576,24 +2171,31 @@ class TranscriptWatcher:
             else:
                 attr.pop(conv_id, None)
 
-        for k, (had_key, old_val) in snap["ck_states"].items():
-            if k in self.state.checklist_messages:
-                if had_key:
-                    self.state.checklist_messages[k]["turn_closed"] = old_val
-                else:
-                    self.state.checklist_messages[k].pop("turn_closed", None)
+        with self.state._lock:
+            for k, (had_key, old_val) in snap["ck_states"].items():
+                if k in self.state.checklist_messages:
+                    if had_key:
+                        self.state.checklist_messages[k]["turn_closed"] = old_val
+                    else:
+                        self.state.checklist_messages[k].pop("turn_closed", None)
 
-        if snap["has_sub"] and conv_id in self.state.subagent_topics:
-            if snap["sub_has_reported"]:
-                self.state.subagent_topics[conv_id]["reported_parent"] = snap["sub_reported"]
-            else:
-                self.state.subagent_topics[conv_id].pop("reported_parent", None)
+            if snap["has_sub"] and conv_id in self.state.subagent_topics:
+                if snap["sub_has_reported"]:
+                    self.state.subagent_topics[conv_id]["reported_parent"] = snap["sub_reported"]
+                else:
+                    self.state.subagent_topics[conv_id].pop("reported_parent", None)
 
     async def process_entry(
-        self, conv_id: str, transcript_path: Path, entry: dict[str, Any]
+        self,
+        conv_id: str,
+        transcript_path: Path,
+        entry: dict[str, Any],
+        *,
+        brain_root: Path | None = None,
+        conv_dir: Path | None = None,
     ) -> list[WatchEvent]:
         events: list[WatchEvent] = []
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or not _is_safe_conv_id(conv_id):
             return events
 
         source = entry.get("source")
@@ -1605,7 +2207,23 @@ class TranscriptWatcher:
             return events
 
         seen_attachments: set[tuple[str, str]] = set()
-        conv_dir = await asyncio.to_thread((self.cfg.brain_dir / conv_id).resolve)
+        resolved_brain = brain_root
+        if resolved_brain is None:
+            try:
+                resolved_brain = await asyncio.to_thread(
+                    lambda: self.cfg.brain_dir.resolve(strict=False)
+                )
+            except (OSError, RuntimeError, ValueError):
+                return events
+        if conv_dir is None:
+            try:
+                conv_dir = await asyncio.to_thread(
+                    lambda: (resolved_brain / conv_id).resolve(strict=False)
+                )
+            except (OSError, RuntimeError, ValueError):
+                return events
+        if conv_dir.parent != resolved_brain or not _is_within_dir(conv_dir, resolved_brain):
+            return events
 
         # User prompt entered in IDE chat
         if source == "USER_EXPLICIT" and etype == "USER_INPUT":
@@ -1640,10 +2258,11 @@ class TranscriptWatcher:
             self._pending_subagents.pop(conv_id, None)
             # Mark any existing checklist for this conversation as belonging to a previous turn
             ck_suffix = f":{conv_id}"
-            for ckey, cinfo in self.state.checklist_messages.items():
-                if ckey.endswith(ck_suffix) and not cinfo.get("turn_closed"):
-                    cinfo["turn_closed"] = True
-                    self._entry_state_dirty = True
+            with self.state._lock:
+                for ckey, cinfo in self.state.checklist_messages.items():
+                    if ckey.endswith(ck_suffix) and not cinfo.get("turn_closed"):
+                        cinfo["turn_closed"] = True
+                        self._entry_state_dirty = True
             user_text = extract_user_request_text(str(entry.get("content") or ""))
             if user_text:
                 step_key = f"{conv_id}:user:{step_index}"
@@ -1665,22 +2284,31 @@ class TranscriptWatcher:
         truncated_raw = entry.get("truncated_fields")
         truncated = truncated_raw if isinstance(truncated_raw, list) else []
         if truncated and ("content" in truncated or "tool_calls" in truncated or "thinking" in truncated):
-            t_res = await asyncio.to_thread(transcript_path.resolve)
-            full_path = t_res.with_name("transcript_full.jsonl")
-            full_entry = await asyncio.to_thread(_lookup_full_step, full_path, step_index)
-            defer_key = (str(t_res), step_index)
-            if full_entry:
-                self._truncated_defer_since.pop(defer_key, None)
-                entry = full_entry
-            else:
-                now_mono = time.monotonic()
-                first_seen = self._truncated_defer_since.get(defer_key)
-                if first_seen is None:
-                    self._truncated_defer_since[defer_key] = now_mono
-                    raise _DeferEntry()
-                if (now_mono - first_seen) < self.FULL_STEP_DEFER_SEC:
-                    raise _DeferEntry()
-                self._truncated_defer_since.pop(defer_key, None)
+            try:
+                t_res = await asyncio.to_thread(lambda: transcript_path.resolve(strict=True))
+            except (OSError, RuntimeError, ValueError):
+                t_res = None
+            if t_res is not None and _is_within_dir(t_res, resolved_brain):
+                full_path = t_res.with_name("transcript_full.jsonl")
+                full_entry = await asyncio.to_thread(
+                    _lookup_full_step,
+                    full_path,
+                    step_index,
+                    brain_root=resolved_brain,
+                )
+                defer_key = (str(t_res), step_index)
+                if full_entry:
+                    self._truncated_defer_since.pop(defer_key, None)
+                    entry = full_entry
+                else:
+                    now_mono = time.monotonic()
+                    first_seen = self._truncated_defer_since.get(defer_key)
+                    if first_seen is None:
+                        self._truncated_defer_since[defer_key] = now_mono
+                        raise _DeferEntry()
+                    if (now_mono - first_seen) < self.FULL_STEP_DEFER_SEC:
+                        raise _DeferEntry()
+                    self._truncated_defer_since.pop(defer_key, None)
 
         if etype == "PLANNER_RESPONSE":
             raw_tool_calls = entry.get("tool_calls")
@@ -1700,16 +2328,20 @@ class TranscriptWatcher:
                     self._pending_subagents.setdefault(conv_id, []).append(
                         {"role": role, "type_name": t_type}
                     )
-                elif tname == "send_message" and conv_id in self.state.subagent_topics:
-                    recip = _unquote_arg(args.get("Recipient"))
-                    sub_info = self.state.subagent_topics[conv_id]
-                    if recip and recip == sub_info.get("parent_conv_id") and not sub_info.get("reported_parent"):
-                        sub_info["reported_parent"] = True
-                        self._entry_state_dirty = True
+                elif tname == "send_message":
+                    with self.state._lock:
+                        sub_info = self.state.subagent_topics.get(conv_id)
+                        if sub_info is not None:
+                            recip = _unquote_arg(args.get("Recipient"))
+                            if recip and recip == sub_info.get("parent_conv_id") and not sub_info.get("reported_parent"):
+                                sub_info["reported_parent"] = True
+                                self._entry_state_dirty = True
                 elif tname == "manage_subagents":
                     action = _unquote_arg(args.get("Action")).lower()
                     if action == "kill_all":
-                        for sid, sinfo in list(self.state.subagent_topics.items()):
+                        with self.state._lock:
+                            sub_items = list(self.state.subagent_topics.items())
+                        for sid, sinfo in sub_items:
                             if sinfo.get("parent_conv_id") == conv_id:
                                 kill_key = f"{conv_id}:sub_kill:{step_index}:{sid}"
                                 if not self.state.was_step_sent(kill_key):
@@ -1726,7 +2358,8 @@ class TranscriptWatcher:
                     elif action == "kill":
                         ids = _parse_json_list_arg(args.get("ConversationIds"))
                         for sid in ids:
-                            sinfo = self.state.subagent_topics.get(sid)
+                            with self.state._lock:
+                                sinfo = self.state.subagent_topics.get(sid)
                             if sinfo and sinfo.get("parent_conv_id") == conv_id:
                                 kill_key = f"{conv_id}:sub_kill:{step_index}:{sid}"
                                 if not self.state.was_step_sent(kill_key):
@@ -1857,6 +2490,8 @@ class TranscriptWatcher:
                     raw_path = _unquote_arg(args.get("Path")).strip()
                     if raw_path:
                         norm_path = await asyncio.to_thread(_resolve_non_strict, raw_path)
+                        if not norm_path:
+                            continue
                         p = Path(norm_path)
                         # Ignore scratch / brain internal files for the Accept All card
                         if p.is_absolute() and _is_within_dir(p, conv_dir):
@@ -1940,10 +2575,10 @@ class TranscriptWatcher:
                 # Detect local artifact links/images referenced outside code blocks/spans
                 scanned_content = _strip_markdown_code(content)
                 send_temp = bool(self.state.send_temp_media)
-                for m in MARKDOWN_LINK_RE.finditer(scanned_content):
+                for link_target in _iter_markdown_links(scanned_content):
                     validated = await asyncio.to_thread(
                         self._validate_media_path,
-                        m.group(1),
+                        link_target,
                         conv_dir,
                         send_temp,
                     )
@@ -1951,7 +2586,9 @@ class TranscriptWatcher:
                         continue
                     p_res, sig = validated
                     ap = str(p_res)
-                    if self.state.sent_artifacts.get(ap) == sig:
+                    with self.state._lock:
+                        already_sent = self.state.sent_artifacts.get(ap) == sig
+                    if already_sent:
                         continue
                     if (ap, sig) in seen_attachments:
                         continue
@@ -1975,9 +2612,17 @@ class TranscriptWatcher:
                     args = raw_args if isinstance(raw_args, dict) else {}
                     questions = _parse_questions_arg(args.get("questions"))
                     for q_idx, q in enumerate(questions):
-                        q_text = str(q.get("question") or "").strip()
+                        q_text = _sanitize_question_text(q.get("question"), _MAX_QUESTION_TEXT_LEN)
                         raw_opts = q.get("options")
-                        options = [str(o) for o in raw_opts] if isinstance(raw_opts, list) else []
+                        options = (
+                            [
+                                opt
+                                for o in raw_opts[:_MAX_QUESTION_OPTIONS]
+                                if (opt := _sanitize_question_text(o, _MAX_OPTION_TEXT_LEN))
+                            ]
+                            if isinstance(raw_opts, list)
+                            else []
+                        )
                         if not q_text:
                             continue
                         step_key = f"{conv_id}:ask:{step_index}:{idx}:{q_idx}"
@@ -2023,87 +2668,93 @@ class TranscriptWatcher:
                     )
 
             # Detect subagent completion: final no-tool-call reply after send_message to parent
-            if (
-                not tool_calls
-                and conv_id in self.state.subagent_topics
-                and self.state.subagent_topics[conv_id].get("reported_parent")
-            ):
-                sinfo = self.state.subagent_topics[conv_id]
-                done_key = f"{conv_id}:sub_done:{step_index}"
-                if not self.state.was_step_sent(done_key):
-                    events.append(
-                        WatchEvent(
-                            kind="subagent_finished",
-                            conversation_id=conv_id,
-                            subagent_id=conv_id,
-                            subagent_role=str(sinfo.get("role") or "Subagent"),
-                            parent_conv_id=str(sinfo.get("parent_conv_id") or ""),
-                            text=content,
-                            step_key=done_key,
+            if not tool_calls:
+                with self.state._lock:
+                    sinfo = self.state.subagent_topics.get(conv_id)
+                if sinfo and sinfo.get("reported_parent"):
+                    done_key = f"{conv_id}:sub_done:{step_index}"
+                    if not self.state.was_step_sent(done_key):
+                        events.append(
+                            WatchEvent(
+                                kind="subagent_finished",
+                                conversation_id=conv_id,
+                                subagent_id=conv_id,
+                                subagent_role=str(sinfo.get("role") or "Subagent"),
+                                parent_conv_id=str(sinfo.get("parent_conv_id") or ""),
+                                text=content,
+                                step_key=done_key,
+                            )
                         )
-                    )
 
         elif etype == "GENERIC":
             # Parse edit_file (+A/-D lines) stats from tool result content
             g_content = str(entry.get("content") or "")
 
-            # Detect newly created subagent
-            m_sub = SUBAGENT_CREATED_RE.search(g_content)
-            if m_sub:
-                sub_id = m_sub.group(1)
-                queue = self._pending_subagents.get(conv_id) or []
-                meta = queue.pop(0) if queue else {"role": f"Subagent {sub_id[:6]}", "type_name": "subagent"}
-                sub_key = f"{conv_id}:sub_start:{sub_id}"
-                if not self.state.was_step_sent(sub_key):
-                    events.append(
-                        WatchEvent(
-                            kind="subagent_started",
-                            conversation_id=conv_id,
-                            subagent_id=sub_id,
-                            subagent_role=meta["role"],
-                            parent_conv_id=conv_id,
-                            step_key=sub_key,
-                        )
+            # Detect newly created subagent only when backed by a real invoke_subagent call
+            sub_id = _extract_created_subagent_id(g_content)
+            queue = self._pending_subagents.get(conv_id)
+            if sub_id and queue and sub_id != conv_id:
+                sub_meta = await asyncio.to_thread(self.get_conversation_meta, sub_id)
+                if sub_meta is not None and not sub_meta.non_top_level:
+                    log.debug(
+                        "Ignoring non-subagent conversation %s reported by %s",
+                        sub_id,
+                        conv_id,
                     )
+                elif sub_meta is not None and (
+                    (sub_meta.parent_conversation_id and sub_meta.parent_conversation_id != conv_id)
+                    or (sub_meta.spawner_conversation_id and sub_meta.spawner_conversation_id != conv_id)
+                ):
+                    log.debug(
+                        "Ignoring mismatched parent metadata for subagent %s (conv=%s)",
+                        sub_id,
+                        conv_id,
+                    )
+                else:
+                    meta = queue.pop(0)
+                    sub_key = f"{conv_id}:sub_start:{sub_id}"
+                    if not self.state.was_step_sent(sub_key):
+                        events.append(
+                            WatchEvent(
+                                kind="subagent_started",
+                                conversation_id=conv_id,
+                                subagent_id=sub_id,
+                                subagent_role=meta["role"],
+                                parent_conv_id=conv_id,
+                                step_key=sub_key,
+                            )
+                        )
 
-            for m_edit in EDIT_RESULT_RE.finditer(g_content):
-                raw_fpath = m_edit.group(1).strip().strip('`"\'')
-                if not raw_fpath:
-                    continue
-                add_n = _safe_int(m_edit.group(2), 0)
-                rem_n = _safe_int(m_edit.group(3), 0)
-                norm_fpath = await asyncio.to_thread(_resolve_non_strict, raw_fpath)
-                p_edit = Path(norm_fpath)
-                if p_edit.is_absolute() and _is_within_dir(p_edit, conv_dir):
-                    continue
-                bucket = self._pending_edits.setdefault(conv_id, {})
-                match_key: str | None = norm_fpath if norm_fpath in bucket else None
-                if match_key is None:
-                    base_name = p_edit.name
-                    name_matches = [
-                        k for k, v in bucket.items() if v.get("name") == base_name
-                    ]
-                    if len(name_matches) == 1:
-                        match_key = name_matches[0]
-                if match_key is not None:
-                    item = bucket[match_key]
-                else:
-                    item = {
-                        "path": norm_fpath,
-                        "name": p_edit.name,
-                        "added": 0,
-                        "removed": 0,
-                        "created": False,
-                        "counted_from_result": False,
-                    }
-                    bucket[norm_fpath] = item
-                if not item["counted_from_result"]:
-                    item["added"] = add_n
-                    item["removed"] = rem_n
-                    item["counted_from_result"] = True
-                else:
-                    item["added"] += add_n
-                    item["removed"] += rem_n
+            edit_bucket = self._pending_edits.get(conv_id)
+            if edit_bucket:
+                for raw_fpath, add_n, rem_n in _iter_edit_results(g_content):
+                    raw_fpath = raw_fpath.strip().strip('`"\'')
+                    if not raw_fpath:
+                        continue
+                    norm_fpath = await asyncio.to_thread(_resolve_non_strict, raw_fpath)
+                    if not norm_fpath:
+                        continue
+                    p_edit = Path(norm_fpath)
+                    if p_edit.is_absolute() and _is_within_dir(p_edit, conv_dir):
+                        continue
+                    match_key: str | None = norm_fpath if norm_fpath in edit_bucket else None
+                    if match_key is None:
+                        base_name = p_edit.name
+                        name_matches = [
+                            k for k, v in edit_bucket.items() if v.get("name") == base_name
+                        ]
+                        if len(name_matches) == 1:
+                            match_key = name_matches[0]
+                    if match_key is None:
+                        continue
+                    item = edit_bucket[match_key]
+                    if not item["counted_from_result"]:
+                        item["added"] = add_n
+                        item["removed"] = rem_n
+                        item["counted_from_result"] = True
+                    else:
+                        item["added"] += add_n
+                        item["removed"] += rem_n
 
             # Append concise intermediate tool result into the current turn spoiler & step card
             if self.state.show_progress and g_content:
@@ -2172,7 +2823,9 @@ class TranscriptWatcher:
                     continue
                 p_res, sig = validated
                 ap = str(p_res)
-                if self.state.sent_artifacts.get(ap) == sig:
+                with self.state._lock:
+                    already_sent = self.state.sent_artifacts.get(ap) == sig
+                if already_sent:
                     continue
                 if (ap, sig) in seen_attachments:
                     continue
@@ -2209,7 +2862,11 @@ class TranscriptWatcher:
         state_dirty = False
         self._has_deferred_entry = False
         try:
-            if not self.state.mirror_enabled:
+            with self.state._lock:
+                mirror_enabled = bool(self.state.mirror_enabled)
+                selected = self.state.selected_conversation_id
+                send_temp = bool(self.state.send_temp_media)
+            if not mirror_enabled:
                 # Advance offsets & artifact sigs so toggling mirror back on never replays missed history
                 existing_offsets, existing_artifacts, send_temp = self._snapshot_seed_inputs()
                 offsets, artifacts = await asyncio.to_thread(
@@ -2224,24 +2881,32 @@ class TranscriptWatcher:
                     state_dirty = True
                 return
 
-            selected = self.state.selected_conversation_id
+            try:
+                brain_root = await asyncio.to_thread(lambda: self.cfg.brain_dir.resolve(strict=True))
+            except (OSError, RuntimeError, ValueError):
+                return
             transcripts = await asyncio.to_thread(self._find_transcripts, 25)
-            send_temp = bool(self.state.send_temp_media)
 
             for t_res in transcripts:
-                conv_id = self._conv_id_from_transcript(t_res)
+                conv_dir = await asyncio.to_thread(
+                    self._resolve_verified_conv_dir, t_res, brain_root
+                )
+                if conv_dir is None:
+                    continue
+                conv_id = conv_dir.name
                 # In forum mode we mirror all active windows & subagents into their dedicated topics
                 if not self.cfg.forum_chat_id and selected != "auto" and conv_id != selected:
                     continue
 
                 self._touch_conv(conv_id)
                 key = str(t_res)
-                offset = self.state.transcript_offsets.get(key)
-                if offset is None:
-                    # Newly created conversation: read from start
-                    offset = 0
-                    self.state.transcript_offsets[key] = 0
-                    state_dirty = True
+                with self.state._lock:
+                    offset = self.state.transcript_offsets.get(key)
+                    if offset is None:
+                        # Newly created conversation: read from start
+                        offset = 0
+                        self.state.transcript_offsets[key] = 0
+                        state_dirty = True
 
                 # Read file metadata off the event loop
                 st_res = await asyncio.to_thread(_stat_transcript, t_res)
@@ -2257,7 +2922,8 @@ class TranscriptWatcher:
                 if rotated:
                     offset = 0
                     self._clear_conv_buffers(conv_id)
-                    self.state.transcript_offsets[key] = 0
+                    with self.state._lock:
+                        self.state.transcript_offsets[key] = 0
                     state_dirty = True
                 self._transcript_inodes[key] = (st_ino, st_size)
 
@@ -2279,7 +2945,8 @@ class TranscriptWatcher:
                                 offset,
                                 skip_to,
                             )
-                            self.state.transcript_offsets[key] = skip_to
+                            with self.state._lock:
+                                self.state.transcript_offsets[key] = skip_to
                             state_dirty = True
                             if hit_cap:
                                 self._pending_repoll = True
@@ -2297,13 +2964,13 @@ class TranscriptWatcher:
                                     try:
                                         entry = json.loads(raw_line)
                                     except Exception as exc:
-                                        snippet = raw_line[:160].replace("\n", "\\n")
                                         log.warning(
-                                            "Skipping invalid JSON line in %s at offset %d: %s (snippet=%r)",
+                                            "Skipping invalid JSON line in %s at offset %d (bytes=%d): %s: %s",
                                             t_res,
                                             offset + consumed,
+                                            len(raw_bytes),
+                                            type(exc).__name__,
                                             exc,
-                                            snippet,
                                         )
                                         consumed += len(raw_bytes)
                                         continue
@@ -2321,7 +2988,13 @@ class TranscriptWatcher:
                                     self._entry_state_dirty = False
                                     self._pending_artifact_sigs.clear()
                                     try:
-                                        events = await self.process_entry(conv_id, t_res, entry)
+                                        events = await self.process_entry(
+                                            conv_id,
+                                            t_res,
+                                            entry,
+                                            brain_root=brain_root,
+                                            conv_dir=conv_dir,
+                                        )
                                     except _DeferEntry:
                                         self._restore_conv_state(conv_id, snap)
                                         self._pending_artifact_sigs.clear()
@@ -2363,7 +3036,8 @@ class TranscriptWatcher:
                                             break
                                         if ev.kind == "attachment" and ev.file_path is not None:
                                             if pre_sig is not None:
-                                                self.state.sent_artifacts[str(ev.file_path)] = pre_sig
+                                                with self.state._lock:
+                                                    self.state.sent_artifacts[str(ev.file_path)] = pre_sig
                                         elif ev.step_key:
                                             self.state.mark_step_sent(ev.step_key)
                                         state_dirty = True
@@ -2390,13 +3064,13 @@ class TranscriptWatcher:
                                         state_dirty = True
                                     consumed += len(raw_bytes)
                                 if consumed > 0:
-                                    self.state.transcript_offsets[key] = offset + consumed
+                                    with self.state._lock:
+                                        self.state.transcript_offsets[key] = offset + consumed
                                     state_dirty = True
                                 if hit_cap and (offset + consumed) < st_size2 and not self._has_deferred_entry:
                                     self._pending_repoll = True
 
                 # Scan conversation brain directory for new/updated settled artifacts
-                conv_dir = t_res.parents[2]
                 artifacts_with_sigs = await asyncio.to_thread(
                     self._scan_conv_artifacts_with_sigs,
                     conv_dir,
@@ -2405,8 +3079,9 @@ class TranscriptWatcher:
                 )
                 for art, sig in artifacts_with_sigs:
                     ap = str(art)
-                    if self.state.sent_artifacts.get(ap) == sig:
-                        continue
+                    with self.state._lock:
+                        if self.state.sent_artifacts.get(ap) == sig:
+                            continue
                     ev = WatchEvent(
                         kind="attachment",
                         conversation_id=conv_id,
@@ -2418,7 +3093,8 @@ class TranscriptWatcher:
                     except Exception:
                         log.exception("Failed dispatching artifact event %s for %s", ap, conv_id)
                         continue
-                    self.state.sent_artifacts[ap] = sig
+                    with self.state._lock:
+                        self.state.sent_artifacts[ap] = sig
                     state_dirty = True
 
             self._evict_old_convs()

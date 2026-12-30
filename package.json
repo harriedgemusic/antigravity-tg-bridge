@@ -2,7 +2,7 @@
   "name": "antigravity-tg-bridge",
   "displayName": "Antigravity Telegram Bridge",
   "description": "Control and mirror Antigravity IDE from Telegram with auto-start, Keychain-secured credentials, and a built-in settings page.",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "publisher": "harriedgemusic",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -242,7 +242,7 @@
         },
         "antigravityTgBridge.pollFallbackIntervalSec": {
           "type": "number",
-          "default": 5.0,
+          "default": 5,
           "minimum": 0.5,
           "maximum": 60,
           "scope": "application",
@@ -250,7 +250,7 @@
         },
         "antigravityTgBridge.topicSyncIntervalSec": {
           "type": "number",
-          "default": 15.0,
+          "default": 15,
           "minimum": 1,
           "maximum": 300,
           "scope": "application",
@@ -258,7 +258,7 @@
         },
         "antigravityTgBridge.infoDeleteDelaySec": {
           "type": "number",
-          "default": 1.0,
+          "default": 1,
           "minimum": 0.1,
           "maximum": 30,
           "scope": "application",

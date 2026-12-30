@@ -9,20 +9,23 @@ from urllib.parse import unquote
 TELEGRAM_TEXT_LIMIT = 3900
 SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9А-Яа-яЁё._-]+")
 
-_MDV2_ESCAPE_RE = re.compile(r"([_*\[\]()~`>#+\-=|{}.!\\])")
+_MDV2_TRANS = str.maketrans({ch: "\\" + ch for ch in "_*[]()~`>#+-=|{}.!\\"})
 _MDV2_CODE_ESCAPE_RE = re.compile(r"([`\\])")
 _MDV2_URL_ESCAPE_RE = re.compile(r"([)\\])")
 _SAFE_URL_SCHEMES = ("http://", "https://", "tg://")
 _FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(?:(`{3,})([^`\n]*)|(~{3,})([^\n]*))$")
 _MAX_FENCE_LANG_LEN = 32
-_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+(.*)$")
 _HR_RE = re.compile(r"^[ \t]{0,3}(?:[-*_][ \t]*){3,}$")
 _UL_RE = re.compile(r"^([ \t]*)[-*+][ \t]+(.*)$")
 _OL_RE = re.compile(r"^([ \t]*)(\d+)\.[ \t]+(.*)$")
 _BQ_RE = re.compile(r"^[ \t]{0,3}>[ \t]?(.*)$")
 _TABLE_SEP_RE = re.compile(r"^[ \t]*\|?(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*:?-+:?[ \t]*\|?[ \t]*$")
 _SAFE_LANG_RE = re.compile(r"^[A-Za-z0-9_+#.-]+$")
-_LINK_TITLE_RE = re.compile(r"""\s+(?:"[^"]*"|'[^']*'|\([^)]*\))\s*$""")
+_MAX_CHECKLIST_ITEMS = 200
+_MAX_CHECKLIST_TITLE_LEN = 300
+_INLINE_TRIGGERS_STYLED = frozenset("\\`![*_~")
+_INLINE_TRIGGERS_PLAIN = frozenset("\\`![")
 
 
 def sanitize_filename(name: str, fallback: str = "file") -> str:
@@ -57,7 +60,7 @@ def utf16_len(text: str) -> int:
 
 
 def escape_mdv2(text: str) -> str:
-    return _MDV2_ESCAPE_RE.sub(r"\\\1", str(text))
+    return str(text).translate(_MDV2_TRANS)
 
 
 def escape_mdv2_code(text: str) -> str:
@@ -119,7 +122,34 @@ def _strip_link_title(raw_url: str) -> str:
         gt = s.find(">")
         if gt != -1:
             return s[1:gt].strip()
-    return _LINK_TITLE_RE.sub("", s).strip()
+    last = s[-1]
+    if last not in ('"', "'", ")"):
+        return s
+    end = len(s) - 1
+    if last in ('"', "'"):
+        start = s.rfind(last, 0, end)
+        if start <= 0 or not s[start - 1].isspace():
+            return s
+        return s[:start].rstrip()
+    # Parenthesized title: find earliest `(` after the last inner `)` preceded by whitespace.
+    prev_close = s.rfind(")", 0, end)
+    pos = s.find("(", max(1, prev_close + 1), end)
+    while pos != -1:
+        if s[pos - 1].isspace():
+            return s[:pos].rstrip()
+        pos = s.find("(", pos + 1, end)
+    return s
+
+
+def _strip_heading_content(raw_body: str) -> str:
+    s = raw_body.rstrip(" \t")
+    without_hashes = s.rstrip("#")
+    if len(without_hashes) < len(s):
+        if not without_hashes:
+            return ""
+        if without_hashes[-1] in (" ", "\t"):
+            s = without_hashes.rstrip(" \t")
+    return s.strip()
 
 
 def mdv2_pre(text: str, lang: str = "") -> str:
@@ -174,12 +204,17 @@ def parse_update_steps_arg(raw_steps: object) -> list[dict[str, str]]:
     if not isinstance(items, list):
         return []
     out: list[dict[str, str]] = []
-    for raw in items:
+    for raw in items[:_MAX_CHECKLIST_ITEMS]:
         if not isinstance(raw, dict):
             continue
-        title = " ".join(str(raw.get("title") or "").split()).strip()
+        raw_title = str(raw.get("title") or "").strip()
+        if len(raw_title) > _MAX_CHECKLIST_TITLE_LEN * 2:
+            raw_title = raw_title[: _MAX_CHECKLIST_TITLE_LEN * 2]
+        title = " ".join(raw_title.split())
         if not title:
             continue
+        if len(title) > _MAX_CHECKLIST_TITLE_LEN:
+            title = title[: _MAX_CHECKLIST_TITLE_LEN - 1].rstrip() + "…"
         status = str(raw.get("status") or "pending").strip().lower()
         if status not in CHECKLIST_STATUSES:
             status = "pending"
@@ -332,10 +367,19 @@ def format_checklist_mdv2(steps: list[dict[str, str]], max_utf16: int = 3900) ->
         rendered = render(cap)
         if utf16_len(rendered) <= max_utf16:
             return rendered
-    for count in range(len(steps) - 1, 0, -1):
-        rendered = render(50, limit_items=count)
-        if utf16_len(rendered) <= max_utf16:
-            return rendered
+    lo = 1
+    hi = len(steps) - 1
+    best_rendered = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = render(50, limit_items=mid)
+        if utf16_len(cand) <= max_utf16:
+            best_rendered = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best_rendered:
+        return best_rendered
     for include_more in (True, False):
         for cap in (30, 20, 12, 8, 5, 3, 2, 1, 0):
             rendered = render(cap, limit_items=1, include_more=include_more)
@@ -510,7 +554,127 @@ def _is_word_char(ch: str) -> bool:
     return ch.isalnum() or ch == "_"
 
 
-def _find_closing_delim(text: str, start: int, delim: str, word_bound: bool = False) -> int:
+class _InlineScanState:
+    __slots__ = (
+        "text",
+        "n",
+        "no_delim_from",
+        "bracket_match",
+        "paren_match",
+        "suffix_max_ticks",
+        "_tick_misses",
+    )
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.n = len(text)
+        self.no_delim_from: dict[tuple[str, bool], int] = {}
+        self.bracket_match: dict[int, int] | None = None
+        self.paren_match: dict[int, int] | None = None
+        self.suffix_max_ticks: list[int] | None = None
+        self._tick_misses = 0
+
+    def _ensure_suffix_max_ticks(self) -> list[int]:
+        arr = self.suffix_max_ticks
+        if arr is not None:
+            return arr
+        text = self.text
+        n = self.n
+        arr = [0] * (n + 1)
+        run = 0
+        best = 0
+        for idx in range(n - 1, -1, -1):
+            if text[idx] == "`":
+                run += 1
+                if run > best:
+                    best = run
+            else:
+                run = 0
+            arr[idx] = best
+        self.suffix_max_ticks = arr
+        return arr
+
+    def find_tick_close(self, tick_len: int, tick_end: int) -> int:
+        if tick_end >= self.n:
+            return -1
+        if self.suffix_max_ticks is not None and self.suffix_max_ticks[tick_end] < tick_len:
+            return -1
+        close = self.text.find("`" * tick_len, tick_end)
+        if close == -1:
+            self._tick_misses += 1
+            if self._tick_misses >= 2:
+                self._ensure_suffix_max_ticks()
+        return close
+
+    def find_closing_bracket(self, open_idx: int) -> int:
+        bm = self.bracket_match
+        if bm is None:
+            bm = {}
+            stack: list[int] = []
+            text = self.text
+            n = self.n
+            j = 0
+            while j < n:
+                c = text[j]
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == "`":
+                    te = j
+                    while te < n and text[te] == "`":
+                        te += 1
+                    tick_len = te - j
+                    close = self.find_tick_close(tick_len, te)
+                    j = close + tick_len if close != -1 else te
+                    continue
+                if c == "[":
+                    stack.append(j)
+                elif c == "]" and stack:
+                    bm[stack.pop()] = j
+                j += 1
+            self.bracket_match = bm
+        return bm.get(open_idx, -1)
+
+    def find_balanced_paren(self, open_idx: int) -> int:
+        pm = self.paren_match
+        if pm is None:
+            pm = {}
+            stack: list[int] = []
+            text = self.text
+            n = self.n
+            j = 0
+            while j < n:
+                c = text[j]
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == "(":
+                    stack.append(j)
+                elif c == ")" and stack:
+                    pm[stack.pop()] = j
+                j += 1
+            self.paren_match = pm
+        return pm.get(open_idx, -1)
+
+    def find_closing_delim(self, start: int, delim: str, word_bound: bool = False) -> int:
+        key = (delim, word_bound)
+        miss_from = self.no_delim_from.get(key)
+        if miss_from is not None and start >= miss_from:
+            return -1
+        res = _find_closing_delim(self.text, start, delim, word_bound=word_bound, _state=self)
+        if res == -1 and (miss_from is None or start < miss_from):
+            self.no_delim_from[key] = start
+        return res
+
+
+def _find_closing_delim(
+    text: str,
+    start: int,
+    delim: str,
+    word_bound: bool = False,
+    *,
+    _state: _InlineScanState | None = None,
+) -> int:
     n = len(text)
     dlen = len(delim)
     i = start
@@ -525,10 +689,16 @@ def _find_closing_delim(text: str, start: int, delim: str, word_bound: bool = Fa
             while tick_end < n and text[tick_end] == "`":
                 tick_end += 1
             tick_len = tick_end - i
-            close = text.find("`" * tick_len, tick_end)
+            close = (
+                _state.find_tick_close(tick_len, tick_end)
+                if _state is not None
+                else text.find("`" * tick_len, tick_end)
+            )
             if close != -1:
                 i = close + tick_len
                 continue
+            i = tick_end
+            continue
         if delim == "*" and text[i] == "*":
             run_end = i
             while run_end < n and text[run_end] == "*":
@@ -600,6 +770,8 @@ def _find_closing_bracket(text: str, start: int) -> int:
             if close != -1:
                 i = close + tick_len
                 continue
+            i = tick_end
+            continue
         if ch == "[":
             depth += 1
         elif ch == "]":
@@ -634,7 +806,7 @@ def _strip_inline_markers_for_label(raw_label: str) -> str:
                 out.append(code_body)
                 i = close + tick_len
                 continue
-            i += 1
+            i = tick_end
             continue
         if ch in "*_~":
             i += 1
@@ -673,8 +845,19 @@ def _inline_to_mdv2(
     out: list[str] = []
     i = 0
     n = len(text)
+    state = _InlineScanState(text)
+    triggers = _INLINE_TRIGGERS_STYLED if allow_nested_style else _INLINE_TRIGGERS_PLAIN
 
     while i < n:
+        plain_end = i
+        while plain_end < n and text[plain_end] not in triggers:
+            plain_end += 1
+        if plain_end > i:
+            out.append(escape_mdv2(text[i:plain_end]))
+            i = plain_end
+            if i >= n:
+                break
+
         ch = text[i]
 
         # Backslash escape in source markdown
@@ -689,7 +872,7 @@ def _inline_to_mdv2(
             while tick_end < n and text[tick_end] == "`":
                 tick_end += 1
             tick_len = tick_end - i
-            close = text.find("`" * tick_len, tick_end)
+            close = state.find_tick_close(tick_len, tick_end)
             if close != -1:
                 code_body = text[tick_end:close]
                 if len(code_body) >= 2 and code_body[0] == " " and code_body[-1] == " " and code_body.strip():
@@ -697,15 +880,15 @@ def _inline_to_mdv2(
                 out.append(f"`{escape_mdv2_code(code_body)}`")
                 i = close + tick_len
                 continue
-            out.append(escape_mdv2(ch))
-            i += 1
+            out.append(escape_mdv2(text[i:tick_end]))
+            i = tick_end
             continue
 
         # Image ![alt](url "title")
         if ch == "!" and i + 1 < n and text[i + 1] == "[":
-            rb = _find_closing_bracket(text, i + 2)
+            rb = state.find_closing_bracket(i + 1)
             if rb != -1 and rb + 1 < n and text[rb + 1] == "(":
-                rp = _find_balanced_paren(text, rb + 2)
+                rp = state.find_balanced_paren(rb + 1)
                 if rp != -1:
                     alt = _strip_inline_markers_for_label(text[i + 2 : rb])
                     url = _strip_link_title(text[rb + 2 : rp])
@@ -722,9 +905,9 @@ def _inline_to_mdv2(
 
         # Link [label](url "title")
         if ch == "[":
-            rb = _find_closing_bracket(text, i + 1)
+            rb = state.find_closing_bracket(i)
             if rb != -1 and rb + 1 < n and text[rb + 1] == "(":
-                rp = _find_balanced_paren(text, rb + 2)
+                rp = state.find_balanced_paren(rb + 1)
                 if rp != -1:
                     raw_label = text[i + 1 : rb].strip()
                     url = _strip_link_title(text[rb + 2 : rp])
@@ -748,7 +931,7 @@ def _inline_to_mdv2(
                 and i + 3 < n
                 and not text[i + 3].isspace()
             ):
-                end = _find_closing_delim(text, i + 3, "***")
+                end = state.find_closing_delim(i + 3, "***")
                 if end != -1:
                     inner = _inline_to_mdv2(
                         text[i + 3 : end],
@@ -766,7 +949,7 @@ def _inline_to_mdv2(
                 and i + 2 < n
                 and not text[i + 2].isspace()
             ):
-                end = _find_closing_delim(text, i + 2, "**")
+                end = state.find_closing_delim(i + 2, "**")
                 if end != -1:
                     inner = _inline_to_mdv2(
                         text[i + 2 : end],
@@ -785,7 +968,7 @@ def _inline_to_mdv2(
                 and i + 2 < n
                 and not text[i + 2].isspace()
             ):
-                end = _find_closing_delim(text, i + 2, "__", word_bound=True)
+                end = state.find_closing_delim(i + 2, "__", word_bound=True)
                 if end != -1 and not re.match(r"^[A-Za-z0-9_]+$", text[i + 2 : end]):
                     inner = _inline_to_mdv2(
                         text[i + 2 : end],
@@ -803,7 +986,7 @@ def _inline_to_mdv2(
                 and i + 2 < n
                 and not text[i + 2].isspace()
             ):
-                end = _find_closing_delim(text, i + 2, "~~")
+                end = state.find_closing_delim(i + 2, "~~")
                 if end != -1:
                     inner = _inline_to_mdv2(
                         text[i + 2 : end],
@@ -821,7 +1004,7 @@ def _inline_to_mdv2(
                 and (i + 1 < n and text[i + 1] != "*" and not text[i + 1].isspace())
                 and (not prev_ch or prev_ch.isspace() or prev_ch in "([{\"'«")
             ):
-                end = _find_closing_delim(text, i + 1, "*")
+                end = state.find_closing_delim(i + 1, "*")
                 if end != -1:
                     inner = _inline_to_mdv2(
                         text[i + 1 : end],
@@ -841,7 +1024,7 @@ def _inline_to_mdv2(
                 and text[i + 1] != "_"
                 and not text[i + 1].isspace()
             ):
-                end = _find_closing_delim(text, i + 1, "_", word_bound=True)
+                end = state.find_closing_delim(i + 1, "_", word_bound=True)
                 if end != -1:
                     inner = _inline_to_mdv2(
                         text[i + 1 : end],
@@ -919,8 +1102,12 @@ def markdown_to_mdv2(text: str) -> str:
         # Heading
         m_h = _HEADING_RE.match(line)
         if m_h:
-            body = _inline_to_mdv2(m_h.group(1).strip(), allow_nested_style=False)
-            out.append(f"*{body}*")
+            heading_text = _strip_heading_content(m_h.group(1))
+            if heading_text:
+                body = _inline_to_mdv2(heading_text, allow_nested_style=False)
+                out.append(f"*{body}*")
+            else:
+                out.append("")
             i += 1
             continue
 
@@ -1361,9 +1548,15 @@ def split_text(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> list[str]:
 
 
 def extract_user_request_text(raw_content: str) -> str:
-    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", raw_content, flags=re.S)
-    text = m.group(1) if m else raw_content
-    return text.strip()
+    open_tag = "<USER_REQUEST>"
+    close_tag = "</USER_REQUEST>"
+    start = raw_content.find(open_tag)
+    if start != -1:
+        body_start = start + len(open_tag)
+        end = raw_content.find(close_tag, body_start)
+        if end != -1:
+            return raw_content[body_start:end].strip()
+    return raw_content.strip()
 
 
 def extract_user_request_title(raw_content: str, max_len: int = 50) -> str:

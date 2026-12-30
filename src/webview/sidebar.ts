@@ -8,6 +8,55 @@ declare function acquireVsCodeApi(): {
 
 const vscode = acquireVsCodeApi()
 const root = document.getElementById('root') as HTMLElement
+let lastStateSnapshot = ''
+
+const VALID_PHASES = new Set([
+  'needs_setup',
+  'stopped',
+  'starting',
+  'running',
+  'shared',
+  'stopping',
+  'conflict',
+  'error',
+])
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function isTrustedHostMessage(event: MessageEvent): boolean {
+  if (window.parent !== window && event.source !== window.parent) return false
+  if (
+    event.origin &&
+    event.origin !== location.origin &&
+    !event.origin.startsWith('vscode-webview://')
+  ) {
+    return false
+  }
+  return isPlainObject(event.data) && typeof event.data.type === 'string'
+}
+
+function isValidSidebarState(data: unknown): data is SidebarOutgoingMessage {
+  if (!isPlainObject(data) || data.type !== 'state') return false
+  if (!isPlainObject(data.status)) return false
+  if (typeof data.status.phase !== 'string' || !VALID_PHASES.has(data.status.phase)) return false
+  if (typeof data.status.message !== 'string' || typeof data.status.role !== 'string') return false
+  if (typeof data.hasBotToken !== 'boolean' || typeof data.depsOk !== 'boolean') return false
+  if (data.accessibilityTrusted !== null && typeof data.accessibilityTrusted !== 'boolean') {
+    return false
+  }
+  if (data.resolvedLanguage !== 'en' && data.resolvedLanguage !== 'ru') return false
+  if (
+    data.lastTest !== undefined &&
+    (!isPlainObject(data.lastTest) || typeof data.lastTest.ok !== 'boolean')
+  ) {
+    return false
+  }
+  return true
+}
 
 function dotClass(phase: SidebarOutgoingMessage['status']['phase']): string {
   if (phase === 'running' || phase === 'shared') return 'dot ok'
@@ -82,8 +131,12 @@ function render(state: SidebarOutgoingMessage): void {
   root.appendChild(card)
 }
 
-window.addEventListener('message', (event: MessageEvent<SidebarOutgoingMessage>) => {
-  if (event.data?.type === 'state') {
+window.addEventListener('message', (event: MessageEvent) => {
+  if (!isTrustedHostMessage(event)) return
+  if (isValidSidebarState(event.data)) {
+    const snap = JSON.stringify(event.data)
+    if (snap === lastStateSnapshot) return
+    lastStateSnapshot = snap
     render(event.data)
   }
 })

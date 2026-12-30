@@ -14,6 +14,87 @@ from styles import WindowStyle, get_style_by_id, pick_style_for_window
 
 log = logging.getLogger(__name__)
 
+_MAX_SENT_STEP_KEYS = 2000
+_MAX_SENT_STEP_KEYS_HARD = 2500
+_MAX_SENT_ARTIFACTS = 3000
+_MAX_TRANSCRIPT_OFFSETS = 1000
+_MAX_TRANSCRIPT_OFFSETS_RECENT = 500
+_MAX_CONV_WINDOW_MAP = 500
+_MAX_CHAT_MESSAGE_KEYS = 500
+_MAX_CHAT_MESSAGE_IDS_PER_KEY = 500
+_MAX_LAST_ATTACHMENTS = 30
+_MAX_RECENT_TG_INPUTS = 50
+_MAX_PENDING_QUESTIONS = 100
+_MAX_PENDING_CHANGES = 50
+_MAX_CHECKLIST_MESSAGES = 200
+
+
+def _to_int(value: Any, field_name: str) -> int:
+    if isinstance(value, (bool, float)):
+        raise ValueError(f"{field_name} must be an integer")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip():
+        return int(value.strip())
+    raise ValueError(f"{field_name} must be an integer")
+
+
+def _to_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a number")
+    return float(value)
+
+
+def _require_bool(value: Any, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a boolean")
+    return value
+
+
+def _require_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    return value
+
+
+def _require_opt_str(raw: dict[str, Any], key: str) -> str | None:
+    value = raw.get(key)
+    if value is None:
+        return None
+    return _require_str(value, key)
+
+
+def _require_opt_int(raw: dict[str, Any], key: str) -> int | None:
+    value = raw.get(key)
+    if value is None:
+        return None
+    return _to_int(value, key)
+
+
+def _require_dict(raw: dict[str, Any], key: str) -> dict[str, Any]:
+    if key not in raw:
+        return {}
+    value = raw[key]
+    if not isinstance(value, dict):
+        raise ValueError(f"{key} must be a JSON object")
+    return value
+
+
+def _require_list(raw: dict[str, Any], key: str) -> list[Any]:
+    if key not in raw:
+        return []
+    value = raw[key]
+    if not isinstance(value, list):
+        raise ValueError(f"{key} must be a JSON array")
+    return value
+
+
+def _trim_dict_oldest(mapping: dict[Any, Any], max_size: int) -> None:
+    excess = len(mapping) - max_size
+    if excess > 0:
+        for k in list(mapping.keys())[:excess]:
+            mapping.pop(k, None)
+
 
 @dataclass
 class PendingQuestion:
@@ -33,9 +114,9 @@ class PendingQuestion:
             "qid": self.qid,
             "conversation_id": self.conversation_id,
             "question_text": self.question_text,
-            "options": self.options,
+            "options": list(self.options),
             "is_multi_select": self.is_multi_select,
-            "selected_indices": self.selected_indices,
+            "selected_indices": list(self.selected_indices),
             "answered": self.answered,
             "chat_id": self.chat_id,
             "message_id": self.message_id,
@@ -44,17 +125,41 @@ class PendingQuestion:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PendingQuestion:
+        if not isinstance(data, dict):
+            raise ValueError("pending question must be a JSON object")
+        qid = _require_str(data["qid"], "pending_questions.qid")
+        options_raw = data.get("options", [])
+        if not isinstance(options_raw, list):
+            raise ValueError("pending_questions.options must be a list")
+        selected_raw = data.get("selected_indices", [])
+        if not isinstance(selected_raw, list):
+            raise ValueError("pending_questions.selected_indices must be a list")
+        is_multi = (
+            _require_bool(data["is_multi_select"], "pending_questions.is_multi_select")
+            if "is_multi_select" in data
+            else False
+        )
+        answered = (
+            _require_bool(data["answered"], "pending_questions.answered")
+            if "answered" in data
+            else False
+        )
+        created_at = (
+            _to_float(data["created_at"], "pending_questions.created_at")
+            if "created_at" in data
+            else time.time()
+        )
         return cls(
-            qid=str(data["qid"]),
-            conversation_id=str(data.get("conversation_id", "")),
-            question_text=str(data.get("question_text", "")),
-            options=[str(x) for x in data.get("options", [])],
-            is_multi_select=bool(data.get("is_multi_select", False)),
-            selected_indices=[int(x) for x in data.get("selected_indices", [])],
-            answered=bool(data.get("answered", False)),
-            chat_id=data.get("chat_id"),
-            message_id=data.get("message_id"),
-            created_at=float(data.get("created_at", time.time())),
+            qid=qid,
+            conversation_id=_require_str(data.get("conversation_id", ""), "pending_questions.conversation_id"),
+            question_text=_require_str(data.get("question_text", ""), "pending_questions.question_text"),
+            options=[str(x) for x in options_raw],
+            is_multi_select=is_multi,
+            selected_indices=[_to_int(x, "pending_questions.selected_indices[]") for x in selected_raw],
+            answered=answered,
+            chat_id=_require_opt_int(data, "chat_id"),
+            message_id=_require_opt_int(data, "message_id"),
+            created_at=created_at,
         )
 
 
@@ -71,7 +176,7 @@ class PendingChanges:
         return {
             "cid": self.cid,
             "conversation_id": self.conversation_id,
-            "files": self.files,
+            "files": [dict(f) for f in self.files],
             "resolved": self.resolved,
             "action": self.action,
             "created_at": self.created_at,
@@ -79,13 +184,29 @@ class PendingChanges:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PendingChanges:
+        if not isinstance(data, dict):
+            raise ValueError("pending changes must be a JSON object")
+        cid = _require_str(data["cid"], "pending_changes.cid")
+        files_raw = data.get("files", [])
+        if not isinstance(files_raw, list):
+            raise ValueError("pending_changes.files must be a list")
+        resolved = (
+            _require_bool(data["resolved"], "pending_changes.resolved")
+            if "resolved" in data
+            else False
+        )
+        created_at = (
+            _to_float(data["created_at"], "pending_changes.created_at")
+            if "created_at" in data
+            else time.time()
+        )
         return cls(
-            cid=str(data["cid"]),
-            conversation_id=str(data.get("conversation_id", "")),
-            files=list(data.get("files", [])),
-            resolved=bool(data.get("resolved", False)),
-            action=str(data.get("action", "")),
-            created_at=float(data.get("created_at", time.time())),
+            cid=cid,
+            conversation_id=_require_str(data.get("conversation_id", ""), "pending_changes.conversation_id"),
+            files=[dict(f) for f in files_raw if isinstance(f, dict)],
+            resolved=resolved,
+            action=_require_str(data.get("action", ""), "pending_changes.action"),
+            created_at=created_at,
         )
 
 
@@ -100,15 +221,36 @@ class BridgeState:
     ) -> None:
         self.path = path
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._default_auto_submit = default_auto_submit
+        self._default_mirror = default_mirror
+        self._default_show_progress = default_show_progress
+        self._default_send_temp_media = default_send_temp_media
+
+        # Runtime-only UI state
+        self.awaiting_custom_answer_for: dict[int, dict[str, Any]] = {}  # user_id -> {qid, chat_id, thread_id, target_title, ts}
+        self.awaiting_folder_path_for: dict[int, dict[str, Any]] = {}  # user_id -> {chat_id, thread_id, ts}
+        self.folder_browser_paths: dict[str, str] = {}  # token -> abs_path
+        self.recent_folder_tokens: dict[str, str] = {}  # token -> abs_path
+        self.chat_tokens: dict[str, str] = {}  # token -> conv_id
+        self.model_tokens: dict[str, str] = {}  # token -> model label
+        self.mode_tokens: dict[str, str] = {}  # token -> permission mode label
+        # In-memory buffer of texts just sent from Telegram -> IDE so we don't echo them back as IDE quotes
+        self.recent_tg_inputs: list[tuple[float, str, str, int | None]] = []  # (ts, norm_text, target_title_low, thread_id)
+
+        self._reset_persisted_fields()
+        self.load()
+
+    def _reset_persisted_fields(self) -> None:
         self._loaded_keys: set[str] = set()
         self.chat_ids: set[int] = set()
         self.target_window_title: str | None = None
         self.target_window_index: int | None = None
         self.selected_conversation_id: str = "auto"  # "auto" or UUID
-        self.auto_submit: bool = default_auto_submit
-        self.mirror_enabled: bool = default_mirror
-        self.show_progress: bool = default_show_progress
-        self.send_temp_media: bool = default_send_temp_media
+        self.auto_submit: bool = self._default_auto_submit
+        self.mirror_enabled: bool = self._default_mirror
+        self.show_progress: bool = self._default_show_progress
+        self.send_temp_media: bool = self._default_send_temp_media
         self.focus_shortcut: str | None = None
         self.submit_key: str | None = None
 
@@ -121,17 +263,8 @@ class BridgeState:
         # Interactive UI state
         self.pending_questions: dict[str, PendingQuestion] = {}
         self.pending_changes: dict[str, PendingChanges] = {}
-        self.awaiting_custom_answer_for: dict[int, dict[str, Any]] = {}  # user_id -> {qid, chat_id, thread_id, target_title, ts}
-        self.awaiting_folder_path_for: dict[int, dict[str, Any]] = {}  # user_id -> {chat_id, thread_id, ts}
-        self.folder_browser_paths: dict[str, str] = {}  # token -> abs_path
-        self.recent_folder_tokens: dict[str, str] = {}  # token -> abs_path
-        self.chat_tokens: dict[str, str] = {}  # token -> conv_id
-        self.model_tokens: dict[str, str] = {}  # token -> model label
-        self.mode_tokens: dict[str, str] = {}  # token -> permission mode label
         self.last_attachments: list[str] = []
         self.chat_message_ids: dict[str, list[int]] = {}  # str(chat_id) -> [message_id, ...]
-        # In-memory buffer of texts just sent from Telegram -> IDE so we don't echo them back as IDE quotes
-        self.recent_tg_inputs: list[tuple[float, str, str, int | None]] = []  # (ts, norm_text, target_title_low, thread_id)
         # Forum mode mappings (persisted)
         self.window_topics: dict[str, dict[str, Any]] = {}  # window_key -> {thread_id, title, project_name, project_path, topic_name, style_id, ...}
         self.window_styles: dict[str, str] = {}  # window_key -> style_id
@@ -142,17 +275,118 @@ class BridgeState:
         self.eager_chat_sync_keys: set[str] = set()  # window keys whose full non-archived chat list stays synced
         self.checklist_messages: dict[str, dict[str, Any]] = {}  # f"{chat_id}:{conv_id}" -> {chat_id, thread_id, message_id, pinned, steps, all_terminal, turn_closed, last_text, updated_at}
 
-        self.load()
-
     def load(self) -> None:
-        if not self.path.exists():
-            return
         with self._lock:
+            if not self.path.exists():
+                return
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict):
                     raise ValueError("state root is not a JSON object")
+
+                self._loaded_keys = set(raw.keys())
+                self.chat_ids = {
+                    _to_int(x, "chat_ids[]") for x in _require_list(raw, "chat_ids")
+                }
+                self.target_window_title = _require_opt_str(raw, "target_window_title")
+                self.target_window_index = _require_opt_int(raw, "target_window_index")
+                self.selected_conversation_id = (
+                    _require_str(raw["selected_conversation_id"], "selected_conversation_id")
+                    if "selected_conversation_id" in raw
+                    else "auto"
+                )
+                if "auto_submit" in raw:
+                    self.auto_submit = _require_bool(raw["auto_submit"], "auto_submit")
+                if "mirror_enabled" in raw:
+                    self.mirror_enabled = _require_bool(raw["mirror_enabled"], "mirror_enabled")
+                if "show_progress" in raw:
+                    self.show_progress = _require_bool(raw["show_progress"], "show_progress")
+                if "send_temp_media" in raw:
+                    self.send_temp_media = _require_bool(raw["send_temp_media"], "send_temp_media")
+                if "focus_shortcut" in raw:
+                    self.focus_shortcut = _require_opt_str(raw, "focus_shortcut")
+                if "submit_key" in raw:
+                    self.submit_key = _require_opt_str(raw, "submit_key")
+                self.transcript_offsets = {
+                    str(k): _to_int(v, "transcript_offsets[]")
+                    for k, v in _require_dict(raw, "transcript_offsets").items()
+                }
+                self.sent_step_keys = [
+                    str(x) for x in _require_list(raw, "sent_step_keys")
+                ][-_MAX_SENT_STEP_KEYS:]
+                self._sent_step_keys_set = set(self.sent_step_keys)
+                self.sent_artifacts = {
+                    str(k): str(v) for k, v in _require_dict(raw, "sent_artifacts").items()
+                }
+                self.pending_questions = {
+                    str(k): PendingQuestion.from_dict(v)
+                    for k, v in _require_dict(raw, "pending_questions").items()
+                    if isinstance(v, dict)
+                }
+                self.pending_changes = {
+                    str(k): PendingChanges.from_dict(v)
+                    for k, v in _require_dict(raw, "pending_changes").items()
+                    if isinstance(v, dict)
+                }
+                self.last_attachments = [
+                    str(x) for x in _require_list(raw, "last_attachments")
+                ][-_MAX_LAST_ATTACHMENTS:]
+                self.chat_message_ids = {
+                    str(k): [
+                        _to_int(m, "chat_message_ids[][]")
+                        for m in v[-_MAX_CHAT_MESSAGE_IDS_PER_KEY:]
+                    ]
+                    for k, v in _require_dict(raw, "chat_message_ids").items()
+                    if isinstance(v, list)
+                }
+                self.window_topics = {
+                    str(k): dict(v)
+                    for k, v in _require_dict(raw, "window_topics").items()
+                    if isinstance(v, dict)
+                }
+                self.window_styles = {
+                    str(k): str(v)
+                    for k, v in _require_dict(raw, "window_styles").items()
+                    if isinstance(v, str) and get_style_by_id(v) is not None
+                }
+                for wk, info in self.window_topics.items():
+                    sid = info.get("style_id")
+                    if wk not in self.window_styles and isinstance(sid, str) and get_style_by_id(sid) is not None:
+                        self.window_styles[wk] = sid
+                self.chat_topics = {
+                    str(k): dict(v)
+                    for k, v in _require_dict(raw, "chat_topics").items()
+                    if isinstance(v, dict)
+                }
+                self.pending_chat_topics = {}
+                for k, v in _require_dict(raw, "pending_chat_topics").items():
+                    if not isinstance(v, dict):
+                        continue
+                    entry = dict(v)
+                    entry.pop("sending", None)
+                    self.pending_chat_topics[str(k)] = entry
+                self.subagent_topics = {
+                    str(k): dict(v)
+                    for k, v in _require_dict(raw, "subagent_topics").items()
+                    if isinstance(v, dict)
+                }
+                self.conv_window_map = {
+                    str(k): str(v)
+                    for k, v in _require_dict(raw, "conv_window_map").items()
+                }
+                self.eager_chat_sync_keys = {
+                    str(x).rstrip("/") if not str(x).startswith("title:") else str(x)
+                    for x in _require_list(raw, "eager_chat_sync_keys")
+                    if str(x).strip()
+                }
+                self.checklist_messages = {
+                    str(k): dict(v)
+                    for k, v in _require_dict(raw, "checklist_messages").items()
+                    if isinstance(v, dict)
+                }
+                self._prune_old_questions()
             except Exception as exc:
+                self._reset_persisted_fields()
                 backup = self.path.with_name(f"{self.path.name}.corrupt.{int(time.time())}")
                 log.warning("Failed loading state file %s (%s); backing up to %s", self.path, exc, backup)
                 try:
@@ -160,96 +394,10 @@ class BridgeState:
                 except OSError:
                     pass
                 return
-            self._loaded_keys = set(raw.keys())
-            self.chat_ids = {int(x) for x in raw.get("chat_ids", [])}
-        self.target_window_title = raw.get("target_window_title")
-        self.target_window_index = raw.get("target_window_index")
-        self.selected_conversation_id = raw.get("selected_conversation_id", "auto")
-        if "auto_submit" in raw:
-            self.auto_submit = bool(raw["auto_submit"])
-        if "mirror_enabled" in raw:
-            self.mirror_enabled = bool(raw["mirror_enabled"])
-        if "show_progress" in raw:
-            self.show_progress = bool(raw["show_progress"])
-        if "send_temp_media" in raw:
-            self.send_temp_media = bool(raw["send_temp_media"])
-        if "focus_shortcut" in raw:
-            self.focus_shortcut = raw["focus_shortcut"]
-        if "submit_key" in raw:
-            self.submit_key = raw["submit_key"]
-        self.transcript_offsets = {
-            str(k): int(v) for k, v in raw.get("transcript_offsets", {}).items()
-        }
-        self.sent_step_keys = [str(x) for x in raw.get("sent_step_keys", [])][-2000:]
-        self._sent_step_keys_set = set(self.sent_step_keys)
-        self.sent_artifacts = {
-            str(k): str(v) for k, v in raw.get("sent_artifacts", {}).items()
-        }
-        self.pending_questions = {
-            str(k): PendingQuestion.from_dict(v)
-            for k, v in raw.get("pending_questions", {}).items()
-            if isinstance(v, dict)
-        }
-        self.pending_changes = {
-            str(k): PendingChanges.from_dict(v)
-            for k, v in raw.get("pending_changes", {}).items()
-            if isinstance(v, dict)
-        }
-        self.last_attachments = [str(x) for x in raw.get("last_attachments", [])][-30:]
-        self.chat_message_ids = {
-            str(k): [int(m) for m in v[-500:]]
-            for k, v in raw.get("chat_message_ids", {}).items()
-            if isinstance(v, list)
-        }
-        self.window_topics = {
-            str(k): dict(v)
-            for k, v in raw.get("window_topics", {}).items()
-            if isinstance(v, dict)
-        }
-        self.window_styles = {
-            str(k): str(v)
-            for k, v in raw.get("window_styles", {}).items()
-            if isinstance(v, str) and get_style_by_id(v) is not None
-        }
-        for wk, info in self.window_topics.items():
-            sid = info.get("style_id")
-            if wk not in self.window_styles and isinstance(sid, str) and get_style_by_id(sid) is not None:
-                self.window_styles[wk] = sid
-        self.chat_topics = {
-            str(k): dict(v)
-            for k, v in raw.get("chat_topics", {}).items()
-            if isinstance(v, dict)
-        }
-        self.pending_chat_topics = {}
-        for k, v in raw.get("pending_chat_topics", {}).items():
-            if not isinstance(v, dict):
-                continue
-            entry = dict(v)
-            entry.pop("sending", None)
-            self.pending_chat_topics[str(k)] = entry
-        self.subagent_topics = {
-            str(k): dict(v)
-            for k, v in raw.get("subagent_topics", {}).items()
-            if isinstance(v, dict)
-        }
-        self.conv_window_map = {
-            str(k): str(v)
-            for k, v in raw.get("conv_window_map", {}).items()
-        }
-        self.eager_chat_sync_keys = {
-            str(x).rstrip("/") if not str(x).startswith("title:") else str(x)
-            for x in raw.get("eager_chat_sync_keys", [])
-            if str(x).strip()
-        }
-        self.checklist_messages = {
-            str(k): dict(v)
-            for k, v in raw.get("checklist_messages", {}).items()
-            if isinstance(v, dict)
-        }
-        self._prune_old_questions()
 
     def has_persisted_key(self, key: str) -> bool:
-        return key in self._loaded_keys
+        with self._lock:
+            return key in self._loaded_keys
 
     def set_bounded_token(
         self,
@@ -258,12 +406,13 @@ class BridgeState:
         value: str,
         max_size: int = 400,
     ) -> None:
-        if token in mapping:
-            mapping.pop(token, None)
-        mapping[token] = value
-        while len(mapping) > max_size:
-            oldest = next(iter(mapping))
-            mapping.pop(oldest, None)
+        with self._lock:
+            if token in mapping:
+                mapping.pop(token, None)
+            mapping[token] = value
+            while len(mapping) > max_size:
+                oldest = next(iter(mapping))
+                mapping.pop(oldest, None)
 
     def snapshot_payload(self) -> dict[str, Any]:
         with self._lock:
@@ -280,38 +429,42 @@ class BridgeState:
                 "focus_shortcut": self.focus_shortcut,
                 "submit_key": self.submit_key,
                 "transcript_offsets": dict(self.transcript_offsets),
-                "sent_step_keys": list(self.sent_step_keys[-2000:]),
-                "sent_artifacts": dict(list(self.sent_artifacts.items())[-3000:]),
+                "sent_step_keys": list(self.sent_step_keys[-_MAX_SENT_STEP_KEYS:]),
+                "sent_artifacts": dict(self.sent_artifacts),
                 "pending_questions": {
-                    k: v.to_dict() for k, v in list(self.pending_questions.items())
+                    k: v.to_dict() for k, v in self.pending_questions.items()
                 },
                 "pending_changes": {
-                    k: v.to_dict() for k, v in list(self.pending_changes.items())
+                    k: v.to_dict() for k, v in self.pending_changes.items()
                 },
-                "last_attachments": list(self.last_attachments[-30:]),
+                "last_attachments": list(self.last_attachments[-_MAX_LAST_ATTACHMENTS:]),
                 "chat_message_ids": {
-                    k: list(v[-500:]) for k, v in list(self.chat_message_ids.items())
+                    k: list(v[-_MAX_CHAT_MESSAGE_IDS_PER_KEY:])
+                    for k, v in self.chat_message_ids.items()
                 },
-                "window_topics": {k: dict(v) for k, v in list(self.window_topics.items())},
+                "window_topics": {k: dict(v) for k, v in self.window_topics.items()},
                 "window_styles": dict(self.window_styles),
-                "chat_topics": {k: dict(v) for k, v in list(self.chat_topics.items())},
+                "chat_topics": {k: dict(v) for k, v in self.chat_topics.items()},
                 "pending_chat_topics": {
                     k: {ek: ev for ek, ev in v.items() if ek != "sending"}
-                    for k, v in list(self.pending_chat_topics.items())
+                    for k, v in self.pending_chat_topics.items()
                 },
-                "subagent_topics": {k: dict(v) for k, v in list(self.subagent_topics.items())},
-                "conv_window_map": dict(list(self.conv_window_map.items())[-500:]),
+                "subagent_topics": {k: dict(v) for k, v in self.subagent_topics.items()},
+                "conv_window_map": dict(self.conv_window_map),
                 "eager_chat_sync_keys": sorted(self.eager_chat_sync_keys),
-                "checklist_messages": {k: dict(v) for k, v in list(self.checklist_messages.items())},
+                "checklist_messages": {k: dict(v) for k, v in self.checklist_messages.items()},
             }
 
     def save(self) -> None:
-        with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            payload = self.snapshot_payload()
-            encoded = json.dumps(payload, ensure_ascii=False, indent=2)
+        with self._io_lock:
+            with self._lock:
+                payload = self.snapshot_payload()
+                encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                parent = self.path.parent
+                target_path = self.path
+            parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(
-                prefix=f".{self.path.name}.", suffix=".tmp", dir=str(self.path.parent)
+                prefix=f".{target_path.name}.", suffix=".tmp", dir=str(parent)
             )
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -322,7 +475,7 @@ class BridgeState:
                     os.chmod(tmp_name, 0o600)
                 except OSError:
                     pass
-                os.replace(tmp_name, self.path)
+                os.replace(tmp_name, target_path)
             except Exception:
                 try:
                     os.unlink(tmp_name)
@@ -331,24 +484,52 @@ class BridgeState:
                 raise
 
     def _prune_old_questions(self) -> None:
-        cutoff = time.time() - 7 * 24 * 3600
-        self.pending_questions = {
-            k: v
-            for k, v in self.pending_questions.items()
-            if v.created_at >= cutoff or not v.answered
-        }
-        if len(self.pending_questions) > 100:
-            items = sorted(self.pending_questions.items(), key=lambda kv: kv[1].created_at)
-            self.pending_questions = dict(items[-100:])
-        if len(self.pending_changes) > 50:
-            items = sorted(self.pending_changes.items(), key=lambda kv: kv[1].created_at)
-            self.pending_changes = dict(items[-50:])
-        if len(self.checklist_messages) > 200:
-            items = sorted(
-                self.checklist_messages.items(),
-                key=lambda kv: float(kv[1].get("updated_at") or 0.0),
-            )
-            self.checklist_messages = dict(items[-200:])
+        with self._lock:
+            now = time.time()
+            cutoff = now - 7 * 24 * 3600
+            for k in [
+                k
+                for k, v in self.pending_questions.items()
+                if v.created_at < cutoff and v.answered
+            ]:
+                self.pending_questions.pop(k, None)
+            if len(self.pending_questions) > _MAX_PENDING_QUESTIONS:
+                items = sorted(self.pending_questions.items(), key=lambda kv: kv[1].created_at)
+                for k, _ in items[:-_MAX_PENDING_QUESTIONS]:
+                    self.pending_questions.pop(k, None)
+            if len(self.pending_changes) > _MAX_PENDING_CHANGES:
+                items = sorted(self.pending_changes.items(), key=lambda kv: kv[1].created_at)
+                for k, _ in items[:-_MAX_PENDING_CHANGES]:
+                    self.pending_changes.pop(k, None)
+            if len(self.checklist_messages) > _MAX_CHECKLIST_MESSAGES:
+                items = sorted(
+                    self.checklist_messages.items(),
+                    key=lambda kv: float(kv[1].get("updated_at") or 0.0),
+                )
+                for k, _ in items[:-_MAX_CHECKLIST_MESSAGES]:
+                    self.checklist_messages.pop(k, None)
+            _trim_dict_oldest(self.sent_artifacts, _MAX_SENT_ARTIFACTS)
+            _trim_dict_oldest(self.conv_window_map, _MAX_CONV_WINDOW_MAP)
+            if len(self.transcript_offsets) > _MAX_TRANSCRIPT_OFFSETS:
+                keys = list(self.transcript_offsets.keys())
+                recent_keep = set(keys[-_MAX_TRANSCRIPT_OFFSETS_RECENT:])
+                older_limit = _MAX_TRANSCRIPT_OFFSETS - len(recent_keep)
+                older = [(self.transcript_offsets[k], k) for k in keys[:-_MAX_TRANSCRIPT_OFFSETS_RECENT]]
+                older.sort(key=lambda item: item[0], reverse=True)
+                keep = recent_keep | {k for _, k in older[:older_limit]}
+                for k in keys:
+                    if k not in keep:
+                        self.transcript_offsets.pop(k, None)
+            _trim_dict_oldest(self.chat_message_ids, _MAX_CHAT_MESSAGE_KEYS)
+            for ids in self.chat_message_ids.values():
+                if len(ids) > _MAX_CHAT_MESSAGE_IDS_PER_KEY:
+                    del ids[:-_MAX_CHAT_MESSAGE_IDS_PER_KEY]
+            if self.recent_tg_inputs:
+                self.recent_tg_inputs[:] = [
+                    item for item in self.recent_tg_inputs if now - item[0] < 30.0
+                ]
+                if len(self.recent_tg_inputs) > _MAX_RECENT_TG_INPUTS:
+                    del self.recent_tg_inputs[:-_MAX_RECENT_TG_INPUTS]
 
     def mark_step_sent(self, key: str) -> bool:
         with self._lock:
@@ -356,33 +537,42 @@ class BridgeState:
                 return False
             self.sent_step_keys.append(key)
             self._sent_step_keys_set.add(key)
-            if len(self.sent_step_keys) > 2500:
-                self.sent_step_keys = self.sent_step_keys[-2000:]
+            if len(self.sent_step_keys) > _MAX_SENT_STEP_KEYS_HARD:
+                del self.sent_step_keys[:-_MAX_SENT_STEP_KEYS]
                 self._sent_step_keys_set = set(self.sent_step_keys)
             return True
 
     def was_step_sent(self, key: str) -> bool:
-        return key in self._sent_step_keys_set
+        with self._lock:
+            return key in self._sent_step_keys_set
 
     def record_attachment(self, path: str) -> None:
-        if path in self.last_attachments:
-            self.last_attachments.remove(path)
-        self.last_attachments.append(path)
-        self.last_attachments = self.last_attachments[-30:]
+        with self._lock:
+            if path in self.last_attachments:
+                self.last_attachments.remove(path)
+            self.last_attachments.append(path)
+            if len(self.last_attachments) > _MAX_LAST_ATTACHMENTS:
+                del self.last_attachments[:-_MAX_LAST_ATTACHMENTS]
 
     def track_message(self, chat_id: int, message_id: int) -> None:
-        key = str(chat_id)
-        ids = self.chat_message_ids.setdefault(key, [])
-        if message_id not in ids:
-            ids.append(message_id)
-            if len(ids) > 500:
-                self.chat_message_ids[key] = ids[-500:]
+        with self._lock:
+            key = str(chat_id)
+            ids = self.chat_message_ids.setdefault(key, [])
+            if message_id not in ids:
+                ids.append(message_id)
+                if len(ids) > _MAX_CHAT_MESSAGE_IDS_PER_KEY:
+                    del ids[:-_MAX_CHAT_MESSAGE_IDS_PER_KEY]
+            _trim_dict_oldest(self.chat_message_ids, _MAX_CHAT_MESSAGE_KEYS)
 
     def pop_chat_messages(self, chat_id: int) -> list[int]:
-        key = str(chat_id)
-        ids = list(self.chat_message_ids.get(key, []))
-        self.chat_message_ids[key] = []
-        return ids
+        with self._lock:
+            key = str(chat_id)
+            ids = self.chat_message_ids.get(key)
+            if not ids:
+                return []
+            out = list(ids)
+            ids.clear()
+            return out
 
     @staticmethod
     def _norm_text(text: str) -> str:
@@ -399,8 +589,13 @@ class BridgeState:
             return
         win_low = (target_title or "").strip().lower()
         now = time.time()
-        self.recent_tg_inputs = [item for item in self.recent_tg_inputs if now - item[0] < 30.0]
-        self.recent_tg_inputs.append((now, norm, win_low, thread_id))
+        with self._lock:
+            self.recent_tg_inputs[:] = [
+                item for item in self.recent_tg_inputs if now - item[0] < 30.0
+            ]
+            self.recent_tg_inputs.append((now, norm, win_low, thread_id))
+            if len(self.recent_tg_inputs) > _MAX_RECENT_TG_INPUTS:
+                del self.recent_tg_inputs[:-_MAX_RECENT_TG_INPUTS]
 
     def consume_if_tg_forwarded(
         self,
@@ -413,104 +608,118 @@ class BridgeState:
             return False
         win_low = (target_title or "").strip().lower()
         now = time.time()
-        self.recent_tg_inputs = [item for item in self.recent_tg_inputs if now - item[0] < 30.0]
-        for idx, (_, t, w, rec_tid) in enumerate(self.recent_tg_inputs):
-            if t != norm:
-                continue
-            if win_low and w and w != win_low:
-                continue
-            if rec_tid is not None and thread_id is not None and int(rec_tid) != int(thread_id):
-                continue
-            self.recent_tg_inputs.pop(idx)
-            return True
-        return False
+        with self._lock:
+            self.recent_tg_inputs[:] = [
+                item for item in self.recent_tg_inputs if now - item[0] < 30.0
+            ]
+            for idx, (_, t, w, rec_tid) in enumerate(self.recent_tg_inputs):
+                if t != norm:
+                    continue
+                if win_low and w and w != win_low:
+                    continue
+                if rec_tid is not None and thread_id is not None and int(rec_tid) != int(thread_id):
+                    continue
+                self.recent_tg_inputs.pop(idx)
+                return True
+            return False
 
     def find_window_topic_by_thread(self, thread_id: int | None) -> tuple[str, dict[str, Any]] | None:
         if thread_id is None:
             return None
-        for wkey, info in self.window_topics.items():
-            if int(info.get("thread_id", -1)) == int(thread_id):
-                return wkey, info
-        return None
+        tid = int(thread_id)
+        with self._lock:
+            for wkey, info in self.window_topics.items():
+                if int(info.get("thread_id", -1)) == tid:
+                    return wkey, info
+            return None
 
     def find_chat_topic_by_thread(self, thread_id: int | None) -> tuple[str, dict[str, Any]] | None:
         if thread_id is None:
             return None
-        for cid, info in self.chat_topics.items():
-            if int(info.get("thread_id", -1)) == int(thread_id):
-                return cid, info
-        return None
+        tid = int(thread_id)
+        with self._lock:
+            for cid, info in self.chat_topics.items():
+                if int(info.get("thread_id", -1)) == tid:
+                    return cid, info
+            return None
 
     def find_pending_chat_topic_by_thread(self, thread_id: int | None) -> tuple[str, dict[str, Any]] | None:
         if thread_id is None:
             return None
-        for wkey, info in self.pending_chat_topics.items():
-            if int(info.get("thread_id", -1)) == int(thread_id):
-                return wkey, info
-        return None
+        tid = int(thread_id)
+        with self._lock:
+            for wkey, info in self.pending_chat_topics.items():
+                if int(info.get("thread_id", -1)) == tid:
+                    return wkey, info
+            return None
 
     def find_subagent_by_thread(self, thread_id: int | None) -> tuple[str, dict[str, Any]] | None:
         if thread_id is None:
             return None
-        for sid, info in self.subagent_topics.items():
-            if int(info.get("thread_id", -1)) == int(thread_id):
-                return sid, info
-        return None
+        tid = int(thread_id)
+        with self._lock:
+            for sid, info in self.subagent_topics.items():
+                if int(info.get("thread_id", -1)) == tid:
+                    return sid, info
+            return None
 
     def get_window_style(self, window_key: str | None) -> WindowStyle | None:
         if not window_key:
             return None
-        sid = self.window_styles.get(window_key)
-        if sid:
-            st = get_style_by_id(sid)
-            if st is not None:
-                return st
-        winfo = self.window_topics.get(window_key)
-        if winfo:
-            return get_style_by_id(winfo.get("style_id"))
-        return None
+        with self._lock:
+            sid = self.window_styles.get(window_key)
+            if sid:
+                st = get_style_by_id(sid)
+                if st is not None:
+                    return st
+            winfo = self.window_topics.get(window_key)
+            if winfo:
+                return get_style_by_id(winfo.get("style_id"))
+            return None
 
     def ensure_window_style(
         self,
         window_key: str,
         active_keys: Iterable[str] | None = None,
     ) -> tuple[WindowStyle, bool]:
-        cur = self.get_window_style(window_key)
-        if cur is not None:
-            changed = self.window_styles.get(window_key) != cur.style_id
-            if changed:
-                self.window_styles[window_key] = cur.style_id
-            return cur, changed
-        picked = pick_style_for_window(
-            window_key, self.window_styles, active_keys=active_keys
-        )
-        self.window_styles[window_key] = picked.style_id
-        return picked, True
+        with self._lock:
+            cur = self.get_window_style(window_key)
+            if cur is not None:
+                changed = self.window_styles.get(window_key) != cur.style_id
+                if changed:
+                    self.window_styles[window_key] = cur.style_id
+                return cur, changed
+            picked = pick_style_for_window(
+                window_key, self.window_styles, active_keys=active_keys
+            )
+            self.window_styles[window_key] = picked.style_id
+            return picked, True
 
     def resolve_window_key_for_conv(self, conv_id: str | None) -> str | None:
         if not conv_id:
             return None
-        cinfo = self.chat_topics.get(conv_id)
-        if cinfo and cinfo.get("window_key"):
-            return str(cinfo["window_key"])
-        direct = self.conv_window_map.get(conv_id)
-        if direct:
-            return direct
-        cur = conv_id
-        visited: set[str] = set()
-        while cur and cur not in visited:
-            visited.add(cur)
-            c_it = self.chat_topics.get(cur)
-            if c_it and c_it.get("window_key"):
-                return str(c_it["window_key"])
-            mapped = self.conv_window_map.get(cur)
-            if mapped:
-                return mapped
-            sinfo = self.subagent_topics.get(cur)
-            if not sinfo:
-                break
-            wk = sinfo.get("window_key")
-            if wk:
-                return str(wk)
-            cur = str(sinfo.get("parent_conv_id") or "")
-        return None
+        with self._lock:
+            cinfo = self.chat_topics.get(conv_id)
+            if cinfo and cinfo.get("window_key"):
+                return str(cinfo["window_key"])
+            direct = self.conv_window_map.get(conv_id)
+            if direct:
+                return direct
+            cur = conv_id
+            visited: set[str] = set()
+            while cur and cur not in visited:
+                visited.add(cur)
+                c_it = self.chat_topics.get(cur)
+                if c_it and c_it.get("window_key"):
+                    return str(c_it["window_key"])
+                mapped = self.conv_window_map.get(cur)
+                if mapped:
+                    return mapped
+                sinfo = self.subagent_topics.get(cur)
+                if not sinfo:
+                    break
+                wk = sinfo.get("window_key")
+                if wk:
+                    return str(wk)
+                cur = str(sinfo.get("parent_conv_id") or "")
+            return None

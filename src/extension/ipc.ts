@@ -33,31 +33,60 @@ function getUidString(): string {
 export function computeSocketPath(runtimeDir: string): string {
   // macOS sun_path is capped at 104 bytes; keep socket under /tmp/ag-tg-<uid>/ (mode 0700).
   const dir = path.join(os.tmpdir(), `ag-tg-${getUidString()}`)
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  let st: fs.Stats
   try {
-    fs.chmodSync(dir, 0o700)
-  } catch {
-    // Best-effort hardening.
+    st = fs.lstatSync(dir)
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
+      throw err
+    }
+    try {
+      fs.mkdirSync(dir, { mode: 0o700 })
+    } catch (mkErr: unknown) {
+      if ((mkErr as NodeJS.ErrnoException | null)?.code !== 'EEXIST') {
+        throw mkErr
+      }
+    }
+    st = fs.lstatSync(dir)
   }
-  const st = fs.lstatSync(dir)
-  if (!st.isDirectory() || st.isSymbolicLink()) {
+  if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new Error(`Unsafe IPC socket directory: ${dir}`)
   }
   if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
     throw new Error(`IPC socket directory is owned by unexpected uid: ${dir}`)
   }
+  if ((st.mode & 0o077) !== 0) {
+    fs.chmodSync(dir, 0o700)
+    st = fs.lstatSync(dir)
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Unsafe IPC socket directory: ${dir}`)
+    }
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw new Error(`IPC socket directory is owned by unexpected uid: ${dir}`)
+    }
+    if ((st.mode & 0o077) !== 0) {
+      throw new Error(`IPC socket directory has unsafe permissions: ${dir}`)
+    }
+  }
   const hash = crypto.createHash('sha256').update(runtimeDir).digest('hex').slice(0, 10)
   return path.join(dir, `b-${hash}.sock`)
 }
 
-export function writeFileAtomic0600(filePath: string, content: string): void {
+export function writeFileAtomic0600(
+  filePath: string,
+  content: string,
+  opts?: { fsync?: boolean },
+): void {
+  const doFsync = opts?.fsync ?? true
   const dir = path.dirname(filePath)
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`)
   const fd = fs.openSync(tmp, 'w', 0o600)
   try {
     fs.writeFileSync(fd, content, 'utf8')
-    fs.fsyncSync(fd)
+    if (doFsync) {
+      fs.fsyncSync(fd)
+    }
   } finally {
     fs.closeSync(fd)
   }
@@ -122,7 +151,7 @@ export class LeaderCoordinator {
   writeStatusFile(status: BridgeStatus): void {
     if (!this.leader) return
     try {
-      writeFileAtomic0600(this.statusPath, JSON.stringify(status, null, 2) + '\n')
+      writeFileAtomic0600(this.statusPath, JSON.stringify(status, null, 2) + '\n', { fsync: false })
     } catch {
       // Ignore transient write failures on shutdown.
     }
@@ -172,7 +201,11 @@ export class LeaderCoordinator {
         }
         this.ipcToken = token
         this.leader = true
-        await this.startServer()
+        const started = await this.startServer()
+        if (!started) {
+          this.releaseLeadership()
+          return false
+        }
         return true
       } catch (err: unknown) {
         const code = (err as NodeJS.ErrnoException | null)?.code
@@ -194,8 +227,8 @@ export class LeaderCoordinator {
     return false
   }
 
-  private async startServer(): Promise<void> {
-    if (this.server) return
+  private async startServer(): Promise<boolean> {
+    if (this.server) return true
     try {
       if (fs.existsSync(this.socketPath)) {
         fs.unlinkSync(this.socketPath)
@@ -204,7 +237,7 @@ export class LeaderCoordinator {
       // Ignore.
     }
 
-    await new Promise<void>((resolve, reject) => {
+    return new Promise<boolean>((resolve, reject) => {
       const server = net.createServer((socket) => {
         let buf = ''
         socket.setEncoding('utf8')
@@ -232,11 +265,12 @@ export class LeaderCoordinator {
           // Best-effort.
         }
         this.server = server
-        resolve()
+        resolve(true)
       })
     }).catch(() => {
       // Release lock if socket listen fails.
       this.releaseLeadership()
+      return false
     })
   }
 

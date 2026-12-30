@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import time
 import uuid
@@ -17,8 +18,8 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
-    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
@@ -163,6 +164,22 @@ _MDV2_BLOCKQUOTE_MAX_UTF16 = 3900
 _FOLDER_PROMPT_TTL_SEC = 300.0
 _CUSTOM_ANSWER_TTL_SEC = 600.0
 _TOKEN_MAP_MAX_SIZE = 400
+_UNAUTH_COOLDOWN_SEC = 60.0
+_UNAUTH_COOLDOWN_MAX_SIZE = 500
+_QUESTION_OPTION_DISPLAY_MAX_UTF16 = 220
+_QUESTION_OPTIONS_BLOCK_MAX_UTF16 = 1200
+_MAX_TELEGRAM_UPLOAD_BYTES = 49 * 1024 * 1024
+_CONV_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_TG_BOT_TOKEN_RE = re.compile(r"(?<![0-9])\d{6,}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])")
+_CONTROL_AND_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]"
+)
+_QUOTA_SCRUB_ENV_KEYS = (
+    "TELEGRAM_BOT_TOKEN",
+    "HOOK_SERVER_TOKEN",
+    "ALLOWED_USER_IDS",
+    "FORUM_CHAT_ID",
+)
 _DEFAULT_MODEL_FALLBACK = [
     "Gemini Helium High",
     "Gemini Helium Medium",
@@ -204,6 +221,19 @@ def _safe_resolve_path(raw: str | Path) -> Path | None:
         return Path(raw).expanduser().resolve()
     except (ValueError, OSError, RuntimeError):
         return None
+
+
+def _is_valid_conv_id(conv_id: str | None) -> bool:
+    if not conv_id or not isinstance(conv_id, str):
+        return False
+    if "/" in conv_id or "\\" in conv_id or ".." in conv_id or "\x00" in conv_id:
+        return False
+    return bool(_CONV_ID_RE.fullmatch(conv_id))
+
+
+def _sanitize_option_text(text: str) -> str:
+    s = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    return _CONTROL_AND_BIDI_RE.sub("", s)
 
 
 def _truncate_plain_utf16(text: str, max_utf16: int, suffix: str = "…") -> str:
@@ -538,6 +568,8 @@ def format_changes_card(changes: PendingChanges) -> str:
             footer.append(f"✅ {mdv2_bold('Accepted all')}")
         elif changes.action == "rejected":
             footer.append(f"✖️ {mdv2_bold('Rejected all')}")
+        elif changes.action == "superseded":
+            footer.append(f"↪️ {mdv2_bold('Superseded (use latest card)')}")
 
     footer_len = utf16_len("\n" + "\n".join(footer)) if footer else 0
     lines = list(header)
@@ -580,7 +612,8 @@ def build_changes_keyboard(changes: PendingChanges) -> InlineKeyboardMarkup:
 
 def build_question_keyboard(q: PendingQuestion) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    for idx, opt in enumerate(q.options):
+    for idx, raw_opt in enumerate(q.options):
+        opt = _sanitize_option_text(raw_opt)
         prefix = ""
         if q.is_multi_select:
             prefix = "✅ " if idx in q.selected_indices else "⬜ "
@@ -594,9 +627,47 @@ def build_question_keyboard(q: PendingQuestion) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def _displayed_question_option_indices(q: PendingQuestion) -> set[int]:
+    shown: set[int] = set()
+    if not q.options:
+        return shown
+    opt_used = 1  # blank separator line
+    for i, raw_opt in enumerate(q.options):
+        opt = _sanitize_option_text(raw_opt)
+        esc_opt = _escape_mdv2_max_utf16(opt, _QUESTION_OPTION_DISPLAY_MAX_UTF16)
+        entry = f"{i + 1}\\. {esc_opt}"
+        if shown and opt_used + 1 + utf16_len(entry) > _QUESTION_OPTIONS_BLOCK_MAX_UTF16:
+            break
+        shown.add(i)
+        opt_used += 1 + utf16_len(entry)
+    return shown
+
+
+def _question_answer_needs_confirm(
+    q: PendingQuestion,
+    indices: list[int],
+    answer_text: str,
+) -> bool:
+    if not indices:
+        return False
+    shown = _displayed_question_option_indices(q)
+    if any(idx not in shown for idx in indices):
+        return True
+    for idx in indices:
+        opt = _sanitize_option_text(q.options[idx])
+        if (
+            utf16_len(opt) > _QUESTION_OPTION_DISPLAY_MAX_UTF16
+            or utf16_len(escape_mdv2(opt)) > _QUESTION_OPTION_DISPLAY_MAX_UTF16
+        ):
+            return True
+    if utf16_len(answer_text) > _QUESTION_OPTION_DISPLAY_MAX_UTF16:
+        return True
+    return False
+
+
 def format_question_text(q: PendingQuestion, conv_title: str) -> str:
     mode = " (можно несколько)" if q.is_multi_select else ""
-    safe_title = _truncate_plain_utf16(conv_title, 100)
+    safe_title = _truncate_plain_utf16(_sanitize_option_text(conv_title), 100)
     header_lines = [
         f"❓ {mdv2_bold(f'Вопрос от Antigravity{mode}')}",
         mdv2_italic(f"Чат: {safe_title}"),
@@ -607,12 +678,12 @@ def format_question_text(q: PendingQuestion, conv_title: str) -> str:
     header_len = utf16_len("\n".join(header_lines))
     opt_lines: list[str] = []
     if q.options:
-        max_opt_total = 1200
         opt_used = 1  # blank separator line
-        for i, opt in enumerate(q.options, start=1):
-            esc_opt = _escape_mdv2_max_utf16(opt, 220)
+        for i, raw_opt in enumerate(q.options, start=1):
+            opt = _sanitize_option_text(raw_opt)
+            esc_opt = _escape_mdv2_max_utf16(opt, _QUESTION_OPTION_DISPLAY_MAX_UTF16)
             entry = f"{i}\\. {esc_opt}"
-            if opt_lines and opt_used + 1 + utf16_len(entry) > max_opt_total:
+            if opt_lines and opt_used + 1 + utf16_len(entry) > _QUESTION_OPTIONS_BLOCK_MAX_UTF16:
                 rem = len(q.options) - (i - 1)
                 opt_lines.append(mdv2_italic(f"… ещё {rem} вар."))
                 break
@@ -621,7 +692,7 @@ def format_question_text(q: PendingQuestion, conv_title: str) -> str:
 
     opts_block_len = (1 + utf16_len("\n" + "\n".join(opt_lines))) if opt_lines else 0
     q_budget = max(120, max_total - header_len - opts_block_len)
-    q_body = _escape_mdv2_max_utf16(q.question_text, q_budget)
+    q_body = _escape_mdv2_max_utf16(_sanitize_option_text(q.question_text), q_budget)
     lines = header_lines + [q_body]
     if opt_lines:
         lines.append("")
@@ -673,6 +744,8 @@ class BotHandlers:
         self._inflight_changes: set[str] = set()
         self._inflight_pending_tokens: dict[str, object] = {}
         self._window_tokens: dict[str, str] = {}
+        self._qconfirm_tokens: dict[str, dict[str, Any]] = {}
+        self._unauth_cooldown: dict[tuple[str, int | None], float] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.router = Router()
         self._register()
@@ -704,10 +777,47 @@ class BotHandlers:
 
     def _scrub_secrets(self, text: str) -> str:
         s = str(text)
-        tok = getattr(self.cfg, "bot_token", "") or ""
-        if tok and tok in s:
-            s = s.replace(tok, "[REDACTED]")
-        return s
+        for attr in ("bot_token", "hook_server_token"):
+            tok = getattr(self.cfg, attr, "") or ""
+            if len(tok) >= 6 and tok in s:
+                s = s.replace(tok, "[REDACTED]")
+        return _TG_BOT_TOKEN_RE.sub("[REDACTED]", s)
+
+    def _should_notify_unauth(self, kind: str, key: int | None) -> bool:
+        now = time.monotonic()
+        bucket = (kind, key)
+        last = self._unauth_cooldown.get(bucket)
+        if last is not None and (now - last) < _UNAUTH_COOLDOWN_SEC:
+            return False
+        if len(self._unauth_cooldown) >= _UNAUTH_COOLDOWN_MAX_SIZE:
+            cutoff = now - _UNAUTH_COOLDOWN_SEC
+            for k in [k for k, ts in self._unauth_cooldown.items() if ts <= cutoff]:
+                self._unauth_cooldown.pop(k, None)
+        if bucket in self._unauth_cooldown:
+            self._unauth_cooldown.pop(bucket, None)
+        self._unauth_cooldown[bucket] = now
+        while len(self._unauth_cooldown) > _UNAUTH_COOLDOWN_MAX_SIZE:
+            oldest = next(iter(self._unauth_cooldown))
+            self._unauth_cooldown.pop(oldest, None)
+        return True
+
+    def _sweep_expired_qconfirms(self, now_ts: float | None = None) -> None:
+        now = time.time() if now_ts is None else now_ts
+        for tok in [
+            k
+            for k, v in list(self._qconfirm_tokens.items())
+            if (now - float(v.get("ts", 0))) > _CUSTOM_ANSWER_TTL_SEC
+        ]:
+            self._qconfirm_tokens.pop(tok, None)
+
+    def _set_qconfirm_token(self, token: str, payload: dict[str, Any]) -> None:
+        self._sweep_expired_qconfirms()
+        if token in self._qconfirm_tokens:
+            self._qconfirm_tokens.pop(token, None)
+        self._qconfirm_tokens[token] = payload
+        while len(self._qconfirm_tokens) > _TOKEN_MAP_MAX_SIZE:
+            oldest = next(iter(self._qconfirm_tokens))
+            self._qconfirm_tokens.pop(oldest, None)
 
     def _notify_poll(self, reason: str = "") -> None:
         cb = self.on_trigger_poll
@@ -754,7 +864,7 @@ class BotHandlers:
         if getattr(self.cfg, "allow_unrestricted_fs", False):
             return True, resolved
         roots: list[Path] = []
-        for candidate in [*self.cfg.projects_roots, self.cfg.browser_default_dir]:
+        for candidate in self.cfg.projects_roots:
             r = _safe_resolve_path(candidate)
             if r is not None:
                 roots.append(r)
@@ -770,6 +880,10 @@ class BotHandlers:
         for root in self.cfg.projects_roots:
             r = _safe_resolve_path(root)
             if r is not None and r.is_dir():
+                return r
+        for root in self.cfg.projects_roots:
+            r = _safe_resolve_path(root)
+            if r is not None:
                 return r
         return resolved or self.cfg.browser_default_dir
 
@@ -812,47 +926,37 @@ class BotHandlers:
         chat = message.chat
         chat_ok, is_private, _ = self._is_authorized_chat(chat)
         if not chat_ok:
-            log.warning(
-                "Ignored message from unauthorized chat %s (type=%s, user=%s)",
-                chat.id if chat else None,
-                getattr(chat, "type", None) if chat else None,
-                uid,
-            )
+            if self._should_notify_unauth("msg_chat", uid):
+                log.warning(
+                    "Ignored message from unauthorized chat %s (type=%s, user=%s)",
+                    chat.id if chat else None,
+                    getattr(chat, "type", None) if chat else None,
+                    uid,
+                )
             return False
         if not self.cfg.allowed_user_ids:
             if is_private:
-                if uid is not None:
-                    managed = os.getenv("AG_TG_MANAGED_BY_EXTENSION", "").strip().lower() in {"1", "true", "yes"}
-                    where = (
-                        "настройках расширения Antigravity Telegram Bridge"
-                        if managed
-                        else mdv2_code(".env")
-                    )
-                    hint = (
-                        f"Добавьте ваш Telegram User ID в {where}:\n"
-                        f"{mdv2_code(f'ALLOWED_USER_IDS={uid}')}\n"
-                        f"и перезапустите бота\\."
-                    )
-                    if managed:
-                        hint = (
-                            f"Добавьте ваш Telegram User ID в {escape_mdv2(where)} "
-                            f"\\(поле {mdv2_bold('Allowed User IDs')}\\):\n"
-                            f"{mdv2_code(str(uid))}\n"
-                            f"и нажмите {mdv2_bold('Save & Restart')}\\."
+                raw_text = (getattr(message, "text", None) or "").strip()
+                first_tok = raw_text.split(None, 1)[0] if raw_text else ""
+                is_start = first_tok.partition("@")[0].casefold() == "/start"
+                if is_start and self._should_notify_unauth("msg_setup", uid):
+                    if uid is not None:
+                        await message.answer(
+                            f"🔒 {mdv2_bold('Доступ не настроен.')}\n"
+                            f"ID not configured\\.\n"
+                            f"Ваш Telegram User ID: {mdv2_code(str(uid))}",
+                            parse_mode="MarkdownV2",
                         )
-                    await message.answer(
-                        f"🔒 {mdv2_bold('Доступ не настроен.')}\n{hint}",
-                        parse_mode="MarkdownV2",
-                    )
-                else:
-                    await message.answer("🔒 Доступ не настроен (не удалось определить Telegram User ID).")
-            else:
+                    else:
+                        await message.answer("🔒 ID not configured (не удалось определить Telegram User ID).")
+            elif self._should_notify_unauth("msg_empty_cfg", chat.id):
                 log.warning("ALLOWED_USER_IDS is empty; ignoring message in chat %s", chat.id)
             return False
         if not self._is_allowed(uid):
-            log.warning("Blocked unauthorized user %s in chat %s", uid, chat.id)
-            if is_private:
-                await message.answer("⛔ Нет доступа к этому боту.")
+            if self._should_notify_unauth("msg_user", uid):
+                log.warning("Blocked unauthorized user %s in chat %s", uid, chat.id)
+                if is_private:
+                    await message.answer("⛔ Нет доступа к этому боту.")
             return False
         if is_private:
             dirty = False
@@ -870,17 +974,19 @@ class BotHandlers:
         chat = callback.message.chat if callback.message else None
         chat_ok, _, _ = self._is_authorized_chat(chat)
         if not chat_ok:
-            log.warning(
-                "Blocked callback from unauthorized chat %s (type=%s, user=%s)",
-                chat.id if chat else None,
-                getattr(chat, "type", None) if chat else None,
-                uid,
-            )
-            await self._answer_callback_safe(callback, "⛔ Нет доступа", show_alert=True)
+            if self._should_notify_unauth("cb_chat", uid):
+                log.warning(
+                    "Blocked callback from unauthorized chat %s (type=%s, user=%s)",
+                    chat.id if chat else None,
+                    getattr(chat, "type", None) if chat else None,
+                    uid,
+                )
+                await self._answer_callback_safe(callback, "⛔ Нет доступа", show_alert=True)
             return False
         if not self._is_allowed(uid):
-            log.warning("Blocked unauthorized callback user %s in chat %s", uid, chat.id if chat else None)
-            await self._answer_callback_safe(callback, "⛔ Нет доступа", show_alert=True)
+            if self._should_notify_unauth("cb_user", uid):
+                log.warning("Blocked unauthorized callback user %s in chat %s", uid, chat.id if chat else None)
+                await self._answer_callback_safe(callback, "⛔ Нет доступа", show_alert=True)
             return False
         return True
 
@@ -1163,7 +1269,12 @@ class BotHandlers:
             keys.add(wk)
             style, changed = self.state.ensure_window_style(wk, active_keys=list(keys))
             if changed:
-                self.state.save()
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    self.state.save()
+                else:
+                    self._spawn_bg(self._save_state(), name="save_style")
         prefix = f"#{win.index} 🗕 " if win.is_minimized else f"#{win.index} "
         if win.project_name:
             base = win.project_name if win.title == win.project_name else f"{win.project_name} ({win.title})"
@@ -1176,6 +1287,8 @@ class BotHandlers:
         chat_id: int,
         win: IDEWindow | None,
         message_thread_id: int | None = None,
+        *,
+        windows: list[IDEWindow] | None = None,
     ) -> None:
         eff_tid = _normalize_thread_id(message_thread_id)
         proj_path = win.project_path if win else None
@@ -1183,7 +1296,7 @@ class BotHandlers:
         conv = await asyncio.to_thread(
             self.watcher.find_conversation_for_project, proj_path, proj_name
         )
-        if not conv:
+        if not conv or not _is_valid_conv_id(conv.conv_id):
             await self.send_temp_info(
                 chat_id,
                 escape_mdv2("ℹ️ Для этого окна пока не найдено сообщений чата."),
@@ -1201,8 +1314,8 @@ class BotHandlers:
             return
 
         if win:
-            windows = await self.ide.list_windows()
-            active_keys = self._active_window_keys(windows or [win])
+            win_list = windows if windows is not None else await self.ide.list_windows()
+            active_keys = self._active_window_keys(win_list or [win])
             wk = window_key_for(win)
             style, changed = self.state.ensure_window_style(wk, active_keys=active_keys)
             if changed:
@@ -1285,11 +1398,11 @@ class BotHandlers:
             lines.append(f"🪟 {mdv2_bold('Окно:')} {mdv2_italic('Antigravity IDE не запущен')}")
 
         conv_title = ""
-        if conv_id:
+        if conv_id and _is_valid_conv_id(conv_id):
             conv_title = await asyncio.to_thread(self.watcher.get_conversation_title, conv_id)
         if not conv_title:
             conv_title = chat_state.get("conversation") or ""
-        if not conv_title and resolved_cid:
+        if not conv_title and resolved_cid and _is_valid_conv_id(resolved_cid):
             conv_title = await asyncio.to_thread(self.watcher.get_conversation_title, resolved_cid)
         if conv_title:
             lines.append(f"💬 {mdv2_bold('Чат:')} {mdv2_italic(_truncate_plain_utf16(conv_title, 140))}")
@@ -1323,7 +1436,7 @@ class BotHandlers:
                 else _truncate_plain_utf16(pulse.replace("pulse AGY ·", "").strip(), 60)
             )
             lines.append(f"📊 {mdv2_bold('Контекст:')} {mdv2_code(clean_pulse)}")
-        elif resolved_cid:
+        elif resolved_cid and _is_valid_conv_id(resolved_cid):
             st = await asyncio.to_thread(self.watcher.get_conversation_context_stats, resolved_cid)
             if st and st["context_tokens"]:
                 lines.append(
@@ -1393,20 +1506,24 @@ class BotHandlers:
 
     def _fetch_quota_sync(self) -> tuple[bool, dict | str]:
         if not self.cfg.agy_cli.exists():
-            return False, f"CLI не найден: {self.cfg.agy_cli}"
+            return False, f"CLI не найден: {self.cfg.agy_cli.name}"
+        env = dict(os.environ)
+        for secret_key in _QUOTA_SCRUB_ENV_KEYS:
+            env.pop(secret_key, None)
         try:
             proc = subprocess.run(
                 [str(self.cfg.agy_cli), "usage", "--json"],
                 capture_output=True,
                 text=True,
                 timeout=15,
+                env=env,
             )
         except subprocess.TimeoutExpired:
             return False, "Таймаут запроса квот (agy usage)."
         except Exception as exc:
             return False, f"Ошибка вызова agy usage ({type(exc).__name__})."
         if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout).strip()
+            err = self._scrub_secrets((proc.stderr or proc.stdout).strip())
             return False, f"agy usage завершился с ошибкой: {err[:200]}"
         try:
             data = json.loads(proc.stdout)
@@ -1421,21 +1538,24 @@ class BotHandlers:
         explicit_conv_id: str | None = None,
     ) -> str | None:
         if explicit_conv_id:
-            return explicit_conv_id
+            return explicit_conv_id if _is_valid_conv_id(explicit_conv_id) else None
         # Respect manual mirror selection only in DM mode; in forum mode it is unused
         if not self.cfg.forum_chat_id and self.state.selected_conversation_id != "auto":
-            return self.state.selected_conversation_id
+            sel = self.state.selected_conversation_id
+            return sel if _is_valid_conv_id(sel) else None
         if target and target.project_path:
             ws_last = await self.ide.read_workspace_last_conversations()
             active_cid = ws_last.get(str(target.project_path).rstrip("/") or "/")
-            if active_cid:
+            if active_cid and _is_valid_conv_id(active_cid):
                 return active_cid
         proj_path = target.project_path if target else None
         proj_name = target.project_name if target else None
         conv = await asyncio.to_thread(
             self.watcher.find_conversation_for_project, proj_path, proj_name
         )
-        return conv.conv_id if conv else None
+        if conv and _is_valid_conv_id(conv.conv_id):
+            return conv.conv_id
+        return None
 
     async def _quota_and_context_text_and_kb(
         self,
@@ -1461,7 +1581,7 @@ class BotHandlers:
         else:
             lines.append(f"{mdv2_bold('Окно:')} {mdv2_italic('не определено')}")
 
-        if resolved_conv_id:
+        if resolved_conv_id and _is_valid_conv_id(resolved_conv_id):
             stats = await asyncio.to_thread(
                 self.watcher.get_conversation_context_stats, resolved_conv_id
             )
@@ -1538,15 +1658,19 @@ class BotHandlers:
             internal = s
         return f"https://t.me/c/{internal}/{int(thread_id)}"
 
-    async def _windows_text_and_kb(self) -> tuple[str, InlineKeyboardMarkup]:
-        if self.cfg.forum_chat_id and self.on_sync_topics:
+    async def _windows_text_and_kb(
+        self,
+        *,
+        windows: list[IDEWindow] | None = None,
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        if windows is None and self.cfg.forum_chat_id and self.on_sync_topics:
             try:
                 await self.on_sync_topics()
             except Exception:
                 log.debug("on_sync_topics failed in _windows_text_and_kb", exc_info=True)
-        windows = await self.ide.list_windows()
+        win_list = windows if windows is not None else await self.ide.list_windows()
         target = self.ide.resolve_target_window(
-            windows, self.state.target_window_title, self.state.target_window_index
+            win_list, self.state.target_window_title, self.state.target_window_index
         )
         rows: list[list[InlineKeyboardButton]] = []
         subtitle = (
@@ -1559,11 +1683,11 @@ class BotHandlers:
             subtitle,
             "",
         ]
-        if not windows:
+        if not win_list:
             lines.append(mdv2_italic("Нет открытых окон или Antigravity IDE не запущен."))
         else:
-            styles_map = await self._ensure_styles_for_windows_async(windows)
-            for w in windows:
+            styles_map = await self._ensure_styles_for_windows_async(win_list)
+            for w in win_list:
                 wkey = window_key_for(w)
                 is_sel = bool(target and window_key_for(target) == wkey)
                 mark = "✅ " if is_sel else ""
@@ -1749,6 +1873,8 @@ class BotHandlers:
             if not convs:
                 lines.append(mdv2_italic("В этом проекте пока нет чатов."))
             for meta in convs:
+                if not _is_valid_conv_id(meta.conv_id):
+                    continue
                 title = meta.title or await asyncio.to_thread(
                     self.watcher.get_conversation_title, meta.conv_id
                 )
@@ -1832,15 +1958,21 @@ class BotHandlers:
     ) -> tuple[str, InlineKeyboardMarkup]:
         eff_title = self.state.target_window_title if target_title is None else target_title
         eff_index = self.state.target_window_index if target_title is None and target_index is None else target_index
-        windows = await self.ide.list_windows()
-        target = self.ide.resolve_target_window(windows, eff_title, eff_index)
-        chat_state = await self.ide.read_chat_state(target.title if target else None)
+        resolved_title = eff_title
+        resolved_index = eff_index
+        if not resolved_title:
+            windows = await self.ide.list_windows()
+            target = self.ide.resolve_target_window(windows, eff_title, eff_index)
+            if target:
+                resolved_title = target.title
+                resolved_index = target.index
+        chat_state = await self.ide.read_chat_state(resolved_title)
         current = chat_state.get(state_key) or "неизвестно"
 
         ok, res = await self.ide.list_popup_options(
             popup_re,
-            target_title=eff_title,
-            target_index=eff_index,
+            target_title=resolved_title,
+            target_index=resolved_index,
         )
         if ok and isinstance(res, list) and res:
             options = [x for x in res if not x.lower().startswith(skip_prefix)][:max_options]
@@ -2039,22 +2171,22 @@ class BotHandlers:
                     allowed_cids.add(sid)
 
         brain_root = _safe_resolve_path(self.cfg.brain_dir)
+        if brain_root is None:
+            return []
         out: list[Path] = []
         for raw in reversed(list(self.state.last_attachments)):
-            p = Path(raw)
-            if allowed_cids is not None and brain_root is not None:
-                p_res = _safe_resolve_path(p)
-                if p_res is None:
-                    continue
-                try:
-                    rel = p_res.relative_to(brain_root)
-                except ValueError:
-                    continue
-                if not rel.parts or rel.parts[0] not in allowed_cids:
-                    continue
+            p_res = _safe_resolve_path(raw)
+            if p_res is None:
+                continue
             try:
-                if p.is_file():
-                    out.append(p)
+                rel = p_res.relative_to(brain_root)
+            except ValueError:
+                continue
+            if allowed_cids is not None and (not rel.parts or rel.parts[0] not in allowed_cids):
+                continue
+            try:
+                if p_res.is_file():
+                    out.append(p_res)
                     if len(out) >= limit:
                         break
             except OSError:
@@ -2079,6 +2211,14 @@ class BotHandlers:
                 conv_filter = chat_match[0]
             elif win_match:
                 win_filter = win_match[0]
+            else:
+                await self.send_temp_info(
+                    chat_id,
+                    escape_mdv2("⚠️ Эта тема не привязана ни к одному окну или чату IDE."),
+                    message_thread_id=eff_tid,
+                    delay=3.0,
+                )
+                return
         files = await asyncio.to_thread(
             self._get_recent_existing_files,
             5,
@@ -2104,43 +2244,96 @@ class BotHandlers:
         file_path: Path,
         caption: str = "",
         message_thread_id: int | None = None,
+        *,
+        allow_outside_brain: bool = False,
     ) -> None:
         eff_tid = _normalize_thread_id(message_thread_id)
+        safe_name = sanitize_filename(file_path.name, fallback="file")
+        display_name = file_path.name or safe_name
 
-        def _stat_file() -> tuple[bool, int]:
+        def _read_attachment_safe() -> tuple[str, int, bytes | None]:
+            target = Path(file_path)
+            if not allow_outside_brain:
+                brain_root = _safe_resolve_path(self.cfg.brain_dir)
+                p_res = _safe_resolve_path(target)
+                if brain_root is None or p_res is None:
+                    return "missing", 0, None
+                try:
+                    p_res.relative_to(brain_root)
+                except ValueError:
+                    return "outside", 0, None
+
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = -1
             try:
-                if not file_path.is_file():
-                    return False, 0
-                return True, file_path.stat().st_size
+                fd = os.open(str(target), flags)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return "missing", 0, None
+                size_stat = int(st.st_size)
+                if size_stat > _MAX_TELEGRAM_UPLOAD_BYTES:
+                    return "oversize", size_stat, None
+                if not allow_outside_brain:
+                    brain_root = _safe_resolve_path(self.cfg.brain_dir)
+                    recheck = _safe_resolve_path(target)
+                    if brain_root is None or recheck is None:
+                        return "missing", 0, None
+                    try:
+                        recheck.relative_to(brain_root)
+                        st2 = os.stat(str(recheck))
+                    except (ValueError, OSError):
+                        return "outside", 0, None
+                    if st2.st_dev != st.st_dev or st2.st_ino != st.st_ino:
+                        return "missing", 0, None
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _MAX_TELEGRAM_UPLOAD_BYTES:
+                        return "oversize", total, None
+                    chunks.append(chunk)
+                return "ok", total, b"".join(chunks)
             except OSError:
-                return False, 0
+                return "missing", 0, None
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
-        exists, size = await asyncio.to_thread(_stat_file)
-        if not exists:
+        status, size, data = await asyncio.to_thread(_read_attachment_safe)
+        if status != "ok" or data is None:
+            if status == "oversize":
+                kwargs = {"message_thread_id": eff_tid} if eff_tid is not None else {}
+                msg = await self.bot.send_message(
+                    chat_id,
+                    f"📎 Файл слишком большой для Telegram ({format_size(size)}):\n{display_name}",
+                    **kwargs,
+                )
+                await self._track_sent_async(chat_id, msg.message_id)
+                return
             await self.send_temp_info(
                 chat_id,
-                escape_mdv2(f"⚠️ Файл не найден: {file_path}"),
+                escape_mdv2(f"⚠️ Файл не найден: {display_name}"),
                 message_thread_id=eff_tid,
             )
             return
+
         kwargs = {"message_thread_id": eff_tid} if eff_tid is not None else {}
-        if size > 49 * 1024 * 1024:
-            msg = await self.bot.send_message(
-                chat_id,
-                f"📎 Файл слишком большой для Telegram ({format_size(size)}):\n{file_path}",
-                **kwargs,
-            )
-            await self._track_sent_async(chat_id, msg.message_id)
-            return
-        doc = FSInputFile(str(file_path), filename=file_path.name)
         cap = caption[:1000] if caption else None
-        if is_image_path(file_path) and size < 9 * 1024 * 1024:
+        if is_image_path(Path(safe_name)) and size < 9 * 1024 * 1024:
             try:
-                sent = await self.bot.send_photo(chat_id, photo=doc, caption=cap, **kwargs)
+                photo_doc = BufferedInputFile(data, filename=safe_name)
+                sent = await self.bot.send_photo(chat_id, photo=photo_doc, caption=cap, **kwargs)
                 await self._track_sent_async(chat_id, sent.message_id)
                 return
             except Exception as exc:
-                log.warning("send_photo failed for %s (%s), falling back to send_document", file_path, exc)
+                log.warning("send_photo failed for %s (%s), falling back to send_document", safe_name, exc)
+        doc = BufferedInputFile(data, filename=safe_name)
         sent = await self.bot.send_document(chat_id, document=doc, caption=cap, **kwargs)
         await self._track_sent_async(chat_id, sent.message_id)
 
@@ -2187,10 +2380,10 @@ class BotHandlers:
             return None
         sub_match = self.state.find_subagent_by_thread(tid)
         if sub_match:
-            return sub_match[0]
+            return sub_match[0] if _is_valid_conv_id(sub_match[0]) else None
         chat_match = self.state.find_chat_topic_by_thread(tid)
         if chat_match:
-            return chat_match[0]
+            return chat_match[0] if _is_valid_conv_id(chat_match[0]) else None
         return None
 
     def _resolve_window_info(
@@ -2350,7 +2543,11 @@ class BotHandlers:
     ) -> tuple[bool, str | None]:
         """If user writes inside a chat topic, make sure that exact chat is open in the IDE window."""
         wkey = str(cinfo.get("window_key") or "")
-        meta = await asyncio.to_thread(self.watcher.get_conversation_meta, chat_cid)
+        meta = (
+            await asyncio.to_thread(self.watcher.get_conversation_meta, chat_cid)
+            if _is_valid_conv_id(chat_cid)
+            else None
+        )
         candidates: list[str] = []
         if meta and meta.title and meta.title.strip():
             candidates.append(meta.title.strip())
@@ -2911,17 +3108,98 @@ class BotHandlers:
         label: str,
         callback_message: Message | None = None,
     ) -> None:
-        conv_title = await asyncio.to_thread(self.watcher.get_conversation_title, q.conversation_id)
+        conv_title = (
+            await asyncio.to_thread(self.watcher.get_conversation_title, q.conversation_id)
+            if _is_valid_conv_id(q.conversation_id)
+            else ""
+        )
         base = format_question_text(q, conv_title)
         prefix = f"\n\n✅ {mdv2_bold(label)} "
         rem = max(64, _MDV2_MAX_UTF16 - utf16_len(base) - utf16_len(prefix))
-        full_text = f"{base}{prefix}{_escape_mdv2_max_utf16(answer_text, rem)}"
+        full_text = f"{base}{prefix}{_escape_mdv2_max_utf16(_sanitize_option_text(answer_text), rem)}"
         if callback_message is not None:
             await self._edit_mdv2(callback_message, full_text, reply_markup=None)
         elif q.chat_id is not None and q.message_id is not None:
             await self._edit_message_by_id_mdv2(
                 int(q.chat_id), int(q.message_id), full_text, reply_markup=None
             )
+
+    async def _send_question_confirm(
+        self,
+        callback: CallbackQuery,
+        q: PendingQuestion,
+        answer_text: str,
+        *,
+        poll_reason: str,
+        answered_label: str,
+        ok_toast: str,
+    ) -> None:
+        sanitized = _sanitize_option_text(answer_text)
+        chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+        eff_tid = _normalize_thread_id(callback.message.message_thread_id) if callback.message else None
+        tok = uuid.uuid4().hex[:12]
+        self._set_qconfirm_token(
+            tok,
+            {
+                "qid": q.qid,
+                "answer_text": sanitized,
+                "poll_reason": poll_reason,
+                "answered_label": answered_label,
+                "ok_toast": ok_toast,
+                "chat_id": chat_id,
+                "thread_id": eff_tid,
+                "user_id": callback.from_user.id,
+                "ts": time.time(),
+            },
+        )
+        header = f"⚠️ {mdv2_bold('Подтвердите отправку полного текста варианта:')}\n\n"
+        chunks = _split_mdv2_blockquote_chunks(sanitized, max_utf16=_MDV2_BLOCKQUOTE_MAX_UTF16)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="✅ Confirm submit", callback_data=f"qcf:{tok}"),
+                    InlineKeyboardButton(text="✖️ Cancel", callback_data=f"qcx:{tok}"),
+                ]
+            ]
+        )
+        if not chunks:
+            await self._send_mdv2(
+                chat_id,
+                f"{header}{mdv2_italic('(пустой ответ)')}",
+                reply_markup=kb,
+                message_thread_id=eff_tid,
+            )
+        elif (
+            len(chunks) == 1
+            and utf16_len(header) + utf16_len(mdv2_blockquote(chunks[0])) <= _MDV2_MAX_UTF16
+        ):
+            await self._send_mdv2(
+                chat_id,
+                f"{header}{mdv2_blockquote(chunks[0])}",
+                reply_markup=kb,
+                message_thread_id=eff_tid,
+            )
+        else:
+            first_bq = mdv2_blockquote(chunks[0])
+            if utf16_len(header) + utf16_len(first_bq) <= _MDV2_MAX_UTF16:
+                await self._send_mdv2(
+                    chat_id,
+                    f"{header}{first_bq}",
+                    message_thread_id=eff_tid,
+                )
+                middle = chunks[1:-1]
+            else:
+                await self._send_mdv2(chat_id, header.rstrip("\n"), message_thread_id=eff_tid)
+                middle = chunks[:-1]
+            for ch in middle:
+                await self._send_mdv2(chat_id, mdv2_blockquote(ch), message_thread_id=eff_tid)
+            await self._send_mdv2(
+                chat_id,
+                mdv2_blockquote(chunks[-1]),
+                reply_markup=kb,
+                message_thread_id=eff_tid,
+            )
+        await self._answer_callback_safe(callback, "Требуется подтверждение полного текста")
 
     async def _submit_question_answer(
         self,
@@ -2932,20 +3210,22 @@ class BotHandlers:
         poll_reason: str,
         answered_label: str,
         ok_toast: str,
-    ) -> None:
+        edit_callback_message: bool = True,
+    ) -> bool:
+        clean_answer = _sanitize_option_text(answer_text)
         if q.qid in self._inflight_questions:
             await self._answer_callback_safe(callback, "Ответ уже отправляется…")
-            return
+            return False
         if q.answered:
             await self._answer_callback_safe(callback, "Вопрос уже закрыт.", show_alert=True)
-            return
+            return False
 
         self._inflight_questions.add(q.qid)
         try:
             t_title, t_idx, notice = self._resolve_target_for_callback(callback, q.conversation_id)
             if notice:
                 await self._answer_callback_safe(callback, notice[:180], show_alert=True)
-                return
+                return False
 
             eff_tid = _normalize_thread_id(callback.message.message_thread_id) if callback.message else None
             chat_match = self._resolve_conv_for_activation(q.conversation_id, callback.message)
@@ -2962,7 +3242,7 @@ class BotHandlers:
                 t_idx=t_idx,
                 submit=True,
                 action=lambda: self.ide.paste_text_to_prompt(
-                    text=answer_text,
+                    text=clean_answer,
                     target_title=t_title,
                     target_index=t_idx,
                     submit=True,
@@ -2972,19 +3252,20 @@ class BotHandlers:
             )
             if not ok:
                 await self._answer_callback_safe(callback, info[:180], show_alert=True)
-                return
+                return False
 
-            self.state.record_tg_forwarded(answer_text, target_title=info, thread_id=eff_tid)
+            self.state.record_tg_forwarded(clean_answer, target_title=info, thread_id=eff_tid)
             q.answered = True
             await self._save_state()
             self._notify_poll(poll_reason)
             await self._edit_question_answered(
                 q,
-                answer_text,
+                clean_answer,
                 label=answered_label,
-                callback_message=callback.message,
+                callback_message=callback.message if edit_callback_message else None,
             )
             await self._answer_callback_safe(callback, ok_toast)
+            return True
         finally:
             self._inflight_questions.discard(q.qid)
 
@@ -3779,7 +4060,7 @@ class BotHandlers:
 
             if self.cfg.forum_chat_id or focus_only:
                 if callback.message:
-                    text, kb = await self._windows_text_and_kb()
+                    text, kb = await self._windows_text_and_kb(windows=refreshed)
                     await self._edit_mdv2(callback.message, text, reply_markup=kb)
                 await self.send_temp_info(
                     chat_id, f"🎯 Фокус на окне: {mdv2_code(label)}", message_thread_id=eff_tid
@@ -3791,7 +4072,9 @@ class BotHandlers:
             await self.send_temp_info(
                 chat_id, f"🎯 Активное окно: {mdv2_code(label)}", message_thread_id=eff_tid
             )
-            await self.send_last_ide_messages(chat_id, active_win, message_thread_id=eff_tid)
+            await self.send_last_ide_messages(
+                chat_id, active_win, message_thread_id=eff_tid, windows=refreshed
+            )
 
         # ---- Folders & browser ----
         @r.callback_query(F.data.startswith("opn:") | F.data.startswith("opb:"))
@@ -3863,7 +4146,7 @@ class BotHandlers:
                 await self._answer_callback_safe(callback, "Некорректные данные", show_alert=True)
                 return
             conv_id = self.state.chat_tokens.get(parts[1])
-            if not conv_id:
+            if not conv_id or not _is_valid_conv_id(conv_id):
                 await self._answer_callback_safe(callback, "Список устарел, обновите /chats.", show_alert=True)
                 return
             t_wkey = (
@@ -3913,7 +4196,7 @@ class BotHandlers:
                 self.state.selected_conversation_id = "auto"
             else:
                 conv_id = self.state.chat_tokens.get(tok)
-                if not conv_id:
+                if not conv_id or not _is_valid_conv_id(conv_id):
                     await self._answer_callback_safe(callback, "Кнопка устарела", show_alert=True)
                     return
                 self.state.selected_conversation_id = conv_id
@@ -3977,6 +4260,35 @@ class BotHandlers:
                 return
             if cid in self._inflight_changes:
                 await self._answer_callback_safe(callback, "Уже обрабатывается…")
+                return
+
+            items = list(self.state.pending_changes.items())
+            cur_pos = next((i for i, (k, _) in enumerate(items) if k == cid), -1)
+            has_newer = any(
+                k != cid
+                and not other.resolved
+                and other.conversation_id == changes.conversation_id
+                and (
+                    other.created_at > changes.created_at
+                    or (other.created_at == changes.created_at and i > cur_pos)
+                )
+                for i, (k, other) in enumerate(items)
+            )
+            if has_newer:
+                changes.resolved = True
+                changes.action = "superseded"
+                await self._save_state()
+                if callback.message:
+                    await self._edit_mdv2(
+                        callback.message,
+                        format_changes_card(changes),
+                        reply_markup=None,
+                    )
+                await self._answer_callback_safe(
+                    callback,
+                    "Эта карточка устарела — используйте самую свежую карточку изменений.",
+                    show_alert=True,
+                )
                 return
 
             self._inflight_changes.add(cid)
@@ -4069,10 +4381,29 @@ class BotHandlers:
                 await self._answer_callback_safe(callback)
                 return
 
+            if qid in self._inflight_questions:
+                await self._answer_callback_safe(callback, "Ответ уже отправляется…")
+                return
+            answer_text = _sanitize_option_text(q.options[idx])
+            if _question_answer_needs_confirm(q, [idx], answer_text):
+                _, _, notice = self._resolve_target_for_callback(callback, q.conversation_id)
+                if notice:
+                    await self._answer_callback_safe(callback, notice[:180], show_alert=True)
+                    return
+                await self._send_question_confirm(
+                    callback,
+                    q,
+                    answer_text,
+                    poll_reason="tg:qopt",
+                    answered_label="Отправлен ответ:",
+                    ok_toast="Ответ отправлен в Antigravity",
+                )
+                return
+
             await self._submit_question_answer(
                 callback,
                 q,
-                q.options[idx],
+                answer_text,
                 poll_reason="tg:qopt",
                 answered_label="Отправлен ответ:",
                 ok_toast="Ответ отправлен в Antigravity",
@@ -4099,18 +4430,127 @@ class BotHandlers:
                     callback, "Сначала выберите хотя бы один вариант.", show_alert=True
                 )
                 return
-            selected = [q.options[i] for i in sorted(q.selected_indices) if 0 <= i < len(q.options)]
-            if not selected:
+            selected_indices = sorted({i for i in q.selected_indices if 0 <= i < len(q.options)})
+            if not selected_indices:
                 await self._answer_callback_safe(callback, "Некорректные данные", show_alert=True)
+                return
+            selected = [_sanitize_option_text(q.options[i]) for i in selected_indices]
+            answer_text = "; ".join(selected)
+            if _question_answer_needs_confirm(q, selected_indices, answer_text):
+                _, _, notice = self._resolve_target_for_callback(callback, q.conversation_id)
+                if notice:
+                    await self._answer_callback_safe(callback, notice[:180], show_alert=True)
+                    return
+                await self._send_question_confirm(
+                    callback,
+                    q,
+                    answer_text,
+                    poll_reason="tg:qsub",
+                    answered_label="Отправлен выбор:",
+                    ok_toast="Отправлено!",
+                )
                 return
             await self._submit_question_answer(
                 callback,
                 q,
-                "; ".join(selected),
+                answer_text,
                 poll_reason="tg:qsub",
                 answered_label="Отправлен выбор:",
                 ok_toast="Отправлено!",
             )
+
+        @r.callback_query(F.data.startswith("qcf:"))
+        async def cb_qcf(callback: CallbackQuery) -> None:
+            if not await self._guard_callback(callback):
+                return
+            parts = (callback.data or "").split(":", 1)
+            if len(parts) != 2 or not parts[1]:
+                await self._answer_callback_safe(callback, "Некорректные данные", show_alert=True)
+                return
+            tok = parts[1]
+            self._sweep_expired_qconfirms()
+            entry = self._qconfirm_tokens.get(tok)
+            if not entry:
+                if callback.message:
+                    await self._edit_mdv2(
+                        callback.message,
+                        f"⌛ {mdv2_bold('Подтверждение истекло или уже использовано.')}",
+                        reply_markup=None,
+                    )
+                await self._answer_callback_safe(
+                    callback, "Подтверждение истекло или уже использовано.", show_alert=True
+                )
+                return
+            if entry.get("user_id") != callback.from_user.id:
+                await self._answer_callback_safe(
+                    callback, "Это подтверждение запросил другой пользователь.", show_alert=True
+                )
+                return
+            if callback.message:
+                eff_tid = _normalize_thread_id(callback.message.message_thread_id)
+                if (
+                    entry.get("chat_id") != callback.message.chat.id
+                    or _normalize_thread_id(entry.get("thread_id")) != eff_tid
+                ):
+                    await self._answer_callback_safe(callback, "Некорректный контекст подтверждения.", show_alert=True)
+                    return
+            qid = str(entry.get("qid") or "")
+            q = self.state.pending_questions.get(qid)
+            if not q or q.answered:
+                self._qconfirm_tokens.pop(tok, None)
+                if callback.message:
+                    await self._edit_mdv2(
+                        callback.message,
+                        f"ℹ️ {mdv2_bold('Вопрос уже закрыт или устарел.')}",
+                        reply_markup=None,
+                    )
+                await self._answer_callback_safe(callback, "Вопрос уже закрыт или устарел.", show_alert=True)
+                return
+            if qid in self._inflight_questions:
+                await self._answer_callback_safe(callback, "Ответ уже отправляется…")
+                return
+            ok = await self._submit_question_answer(
+                callback,
+                q,
+                str(entry.get("answer_text") or ""),
+                poll_reason=str(entry.get("poll_reason") or "tg:qcf"),
+                answered_label=str(entry.get("answered_label") or "Отправлен ответ:"),
+                ok_toast=str(entry.get("ok_toast") or "Отправлено!"),
+                edit_callback_message=False,
+            )
+            if ok:
+                self._qconfirm_tokens.pop(tok, None)
+                if callback.message:
+                    await self._edit_mdv2(
+                        callback.message,
+                        f"✅ {mdv2_bold('Отправка подтверждена')}",
+                        reply_markup=None,
+                    )
+
+        @r.callback_query(F.data.startswith("qcx:"))
+        async def cb_qcx(callback: CallbackQuery) -> None:
+            if not await self._guard_callback(callback):
+                return
+            parts = (callback.data or "").split(":", 1)
+            if len(parts) != 2 or not parts[1]:
+                await self._answer_callback_safe(callback, "Некорректные данные", show_alert=True)
+                return
+            tok = parts[1]
+            self._sweep_expired_qconfirms()
+            entry = self._qconfirm_tokens.get(tok)
+            if entry and entry.get("user_id") != callback.from_user.id:
+                await self._answer_callback_safe(
+                    callback, "Это подтверждение запросил другой пользователь.", show_alert=True
+                )
+                return
+            self._qconfirm_tokens.pop(tok, None)
+            if callback.message:
+                await self._edit_mdv2(
+                    callback.message,
+                    f"✖️ {mdv2_bold('Отправка отменена')}",
+                    reply_markup=None,
+                )
+            await self._answer_callback_safe(callback, "Отменено")
 
         @r.callback_query(F.data.startswith("qcus:"))
         async def cb_qcus(callback: CallbackQuery) -> None:
@@ -4144,7 +4584,7 @@ class BotHandlers:
             if callback.message:
                 header = "✍️ Введите свой ответ на вопрос:\n"
                 budget = max(80, _MDV2_MAX_UTF16 - utf16_len(header) - 2)
-                body = _escape_mdv2_max_utf16(q.question_text, budget)
+                body = _escape_mdv2_max_utf16(_sanitize_option_text(q.question_text), budget)
                 prompt_text = f"{header}_{body}_" if body else header.rstrip("\n")
                 await self._send_mdv2(chat_id, prompt_text, message_thread_id=eff_tid)
 
@@ -4243,11 +4683,12 @@ class BotHandlers:
                             self._inflight_questions.discard(custom_qid)
                         return
 
-                    await self._forward_text_to_ide(
-                        message,
-                        text,
-                        submit_override=True,
-                        allow_dm_in_forum_mode=True,
+                    await self.send_temp_info(
+                        message.chat.id,
+                        escape_mdv2("⚠️ Вопрос истёк или недоступен — ответ не отправлен."),
+                        reply_to_message_id=message.message_id,
+                        message_thread_id=eff_tid,
+                        delay=3.5,
                     )
                     return
 

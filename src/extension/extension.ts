@@ -148,13 +148,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   applyStatusBar(manager.getStatus())
 
   if (manager.getStatus().phase === 'needs_setup' && !secretStore.getSummary().hasBotToken) {
-    const pick = await vscode.window.showInformationMessage(
-      'Antigravity Telegram Bridge needs your Telegram Bot Token to start.',
-      'Open Settings',
-    )
-    if (pick === 'Open Settings') {
-      SettingsPanel.show(context, manager)
-    }
+    void vscode.window
+      .showInformationMessage(
+        'Antigravity Telegram Bridge needs your Telegram Bot Token to start.',
+        'Open Settings',
+      )
+      .then((pick) => {
+        if (pick === 'Open Settings') {
+          SettingsPanel.show(context, manager)
+        }
+      })
   }
 }
 

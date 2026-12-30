@@ -1,7 +1,48 @@
 import * as vscode from 'vscode'
+import { isValidHostOrIp } from './security'
 import type { BridgeSettings, UiLanguage } from './types'
 
 const SECTION = 'antigravityTgBridge'
+
+type SettingValidator =
+  | { kind: 'boolean' }
+  | { kind: 'string'; validate?: (v: string) => boolean; reason?: string }
+  | { kind: 'enum'; values: ReadonlyArray<string> }
+  | { kind: 'number'; min: number; max: number; integer?: boolean }
+
+const SETTINGS_SCHEMA: Record<keyof BridgeSettings, SettingValidator> = {
+  autoStart: { kind: 'boolean' },
+  pythonPath: { kind: 'string' },
+  autoSubmit: { kind: 'boolean' },
+  mirrorEnabled: { kind: 'boolean' },
+  showProgress: { kind: 'boolean' },
+  sendTempMedia: { kind: 'boolean' },
+  restoreClipboard: { kind: 'boolean' },
+  focusChatShortcut: { kind: 'enum', values: ['cmd+l', 'cmd+shift+l', 'none'] },
+  submitKey: { kind: 'enum', values: ['ctrl+enter', 'cmd+enter', 'enter'] },
+  projectsRoots: { kind: 'string' },
+  browserDefaultDir: { kind: 'string' },
+  allowUnrestrictedFs: { kind: 'boolean' },
+  realtimeSyncEnabled: { kind: 'boolean' },
+  realtimeDebounceMs: { kind: 'number', min: 10, max: 2000 },
+  pollIntervalSec: { kind: 'number', min: 0.25, max: 30 },
+  pollFallbackIntervalSec: { kind: 'number', min: 0.5, max: 60 },
+  topicSyncIntervalSec: { kind: 'number', min: 1, max: 300 },
+  infoDeleteDelaySec: { kind: 'number', min: 0.1, max: 30 },
+  hookServerEnabled: { kind: 'boolean' },
+  hookServerHost: {
+    kind: 'string',
+    validate: (v) => v.length > 0 && isValidHostOrIp(v),
+    reason: 'must be a valid hostname, IPv4, or IPv6 literal',
+  },
+  hookServerPort: { kind: 'number', min: 1, max: 65535, integer: true },
+  appName: { kind: 'string' },
+  ideCliPath: { kind: 'string' },
+  agyCliPath: { kind: 'string' },
+  dataDir: { kind: 'string' },
+  storageJsonPath: { kind: 'string' },
+  uiLanguage: { kind: 'enum', values: ['auto', 'en', 'ru'] },
+}
 
 export const SETTINGS_KEYS: ReadonlyArray<keyof BridgeSettings> = [
   'autoStart',
@@ -32,6 +73,57 @@ export const SETTINGS_KEYS: ReadonlyArray<keyof BridgeSettings> = [
   'storageJsonPath',
   'uiLanguage',
 ]
+
+export function validateBridgeSetting(key: keyof BridgeSettings, value: unknown): string | null {
+  const rule = SETTINGS_SCHEMA[key]
+  switch (rule.kind) {
+    case 'boolean':
+      return typeof value === 'boolean' ? null : `Setting '${key}' must be a boolean.`
+    case 'string':
+      if (typeof value !== 'string') return `Setting '${key}' must be a string.`
+      if (value.includes('\0')) return `Setting '${key}' must not contain NUL bytes.`
+      if (rule.validate && !rule.validate(value)) {
+        return `Setting '${key}' ${rule.reason ?? 'is invalid'}.`
+      }
+      return null
+    case 'enum':
+      return typeof value === 'string' && rule.values.includes(value)
+        ? null
+        : `Setting '${key}' must be one of: ${rule.values.join(', ')}.`
+    case 'number':
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        return `Setting '${key}' must be a finite number.`
+      }
+      if (rule.integer && !Number.isInteger(value)) {
+        return `Setting '${key}' must be an integer.`
+      }
+      if (value < rule.min || value > rule.max) {
+        return `Setting '${key}' must be between ${rule.min} and ${rule.max}.`
+      }
+      return null
+  }
+}
+
+export function validateBridgeSettingsPatch(partial: unknown): Partial<BridgeSettings> {
+  if (typeof partial !== 'object' || partial === null || Array.isArray(partial)) {
+    throw new Error('Settings patch must be a plain object.')
+  }
+  const src = partial as Record<string, unknown>
+  const clean: Record<string, unknown> = {}
+  for (const key of SETTINGS_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(src, key) || src[key] === undefined) continue
+    let val = src[key]
+    if (key === 'hookServerHost' && typeof val === 'string') {
+      val = val.trim() || '127.0.0.1'
+    }
+    const err = validateBridgeSetting(key, val)
+    if (err) {
+      throw new Error(err)
+    }
+    clean[key] = val
+  }
+  return clean as Partial<BridgeSettings>
+}
 
 export function readBridgeSettings(): BridgeSettings {
   const cfg = vscode.workspace.getConfiguration(SECTION)
@@ -77,11 +169,12 @@ export function readBridgeSettings(): BridgeSettings {
 }
 
 export async function updateBridgeSettings(partial: Partial<BridgeSettings>): Promise<void> {
+  const validated = validateBridgeSettingsPatch(partial)
   const cfg = vscode.workspace.getConfiguration(SECTION)
   const updates: PromiseLike<void>[] = []
   for (const key of SETTINGS_KEYS) {
-    if (Object.prototype.hasOwnProperty.call(partial, key) && partial[key] !== undefined) {
-      updates.push(cfg.update(key, partial[key], vscode.ConfigurationTarget.Global))
+    if (Object.prototype.hasOwnProperty.call(validated, key) && validated[key] !== undefined) {
+      updates.push(cfg.update(key, validated[key], vscode.ConfigurationTarget.Global))
     }
   }
   await Promise.all(updates)

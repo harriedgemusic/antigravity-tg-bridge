@@ -809,7 +809,8 @@ class HandlersAndBotTests(unittest.IsolatedAsyncioTestCase):
             }
             self.assertIsNone(app._find_pending_for_window_locked("/repos/proj1", conv_id="p1-old"))
 
-            # Closing proj2 closes its chat topics; reopening proj2 reopens them
+            # Closing proj2 closes its chat topics; reopening proj2 reopens them (separate minute window)
+            app._forum_op_timestamps.clear()
             app.ide.list_windows_checked = AsyncMock(return_value=([win1], True))
             await app.sync_window_topics(force_close=True)
             self.assertTrue(st.chat_topics["p2-a"]["closed"])
@@ -1263,6 +1264,248 @@ class HandlersAndBotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(metas, {})
             self.assertFalse(ok)
 
+    async def test_forum_rate_limiter_edit_deferred_and_step_card_pacing(self) -> None:
+        from aiogram.methods import EditMessageText
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = config_mod.Config(
+                bot_token="123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                allowed_user_ids={1},
+                forum_chat_id=-1001,
+                data_dir=root,
+                runtime_dir=root / "rt",
+                inbox_dir=root / "rt/inbox",
+                state_file=root / "rt/state.json",
+            )
+            app = bot_mod.BridgeApp.__new__(bot_mod.BridgeApp)
+            app.cfg = cfg
+            app.state = state_mod.BridgeState(cfg.state_file)
+            app.state.show_progress = True
+            app._forum_flood_until = 0.0
+            app._forum_op_timestamps = bot_mod.deque()
+            app._forum_last_step_card_at = 0.0
+            app._step_card_msg = {"c1:1": 77}
+            app._step_card_last_edit = {"c1:1": 0.0}
+            app._chain_msg_ids = {}
+            app._chain_last_msg = {}
+            app._turn_user_msg_id = {}
+            app._send_to_forum = AsyncMock(return_value=SimpleNamespace(message_id=99, message_thread_id=10))
+            app._resolve_forum_dest = AsyncMock(return_value=(10, "chat", {"thread_id": 10}))
+            app.bot = SimpleNamespace(
+                edit_message_text=AsyncMock(
+                    side_effect=TelegramRetryAfter(
+                        EditMessageText(chat_id=-1001, message_id=77, text="x"), "flood", 25
+                    )
+                ),
+                send_message=AsyncMock(return_value=SimpleNamespace(message_id=123, message_thread_id=10)),
+            )
+
+            # Edit hits TelegramRetryAfter once: records cooldown and returns "deferred" (no sleep/retry)
+            with patch("bot.asyncio.sleep", new_callable=AsyncMock) as sleep_mock:
+                res = await app._edit_msg_result(-1001, 77, "hello", priority="low")
+            self.assertEqual(res, "deferred")
+            self.assertTrue(app._in_forum_flood_cooldown())
+            self.assertEqual(app.bot.edit_message_text.await_count, 1)
+            sleep_mock.assert_not_called()
+
+            # While in cooldown, _edit_msg_result skips immediately and step_card keeps existing message_id
+            res2 = await app._edit_msg_result(-1001, 77, "hello2", priority="low")
+            self.assertEqual(res2, "deferred")
+            self.assertEqual(app.bot.edit_message_text.await_count, 1)
+            await app.on_watch_event(
+                watcher_mod.WatchEvent(kind="step_card", conversation_id="c1", text="step update", step_id="c1:1")
+            )
+            self.assertEqual(app._step_card_msg.get("c1:1"), 77)
+            app._send_to_forum.assert_not_called()
+
+            # Low-priority checklist edit deferred preserves previous last_text and does not send replacement
+            app.state.checklist_messages["-1001:c1"] = {
+                "chat_id": -1001,
+                "thread_id": 10,
+                "message_id": 50,
+                "pinned": True,
+                "steps": [{"title": "a", "status": "in_progress"}],
+                "all_terminal": False,
+                "turn_closed": False,
+                "last_text": "old",
+                "updated_at": 1.0,
+            }
+            await app._upsert_checklist_message(
+                -1001, "c1", 10, "new text", [{"title": "a", "status": "in_progress"}], False, is_forum=True
+            )
+            self.assertEqual(app.state.checklist_messages["-1001:c1"]["last_text"], "old")
+            app._send_to_forum.assert_not_called()
+
+            # Low-priority budget stops at 12, reserving slots up to 18 for high-priority sends
+            app._forum_flood_until = 0.0
+            app._forum_op_timestamps.clear()
+            for _ in range(bot_mod._FORUM_RATE_LOW_MAX_OPS):
+                self.assertTrue(app._try_acquire_forum_slot("low"))
+            self.assertFalse(app._try_acquire_forum_slot("low"))
+            sent = await app._send_msg_safe(-1001, "final reply", priority="high")
+            self.assertIsNotNone(sent)
+            self.assertEqual(app.bot.send_message.await_count, 1)
+
+            # Global step-card spacing blocks a second step card immediately after the first
+            app._forum_op_timestamps.clear()
+            app._forum_last_step_card_at = 0.0
+            app.bot.edit_message_text = AsyncMock(return_value=True)
+            await app.on_watch_event(
+                watcher_mod.WatchEvent(kind="step_card", conversation_id="c1", text="s1", step_id="c1:1")
+            )
+            await app.on_watch_event(
+                watcher_mod.WatchEvent(kind="step_card", conversation_id="c2", text="s2", step_id="c2:1")
+            )
+            self.assertEqual(app.bot.edit_message_text.await_count, 1)
+            app._send_to_forum.assert_not_called()
+
+    async def test_delete_chain_messages_respects_flood_and_caps_fallback(self) -> None:
+        from aiogram.methods import DeleteMessages
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = config_mod.Config(
+                bot_token="123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                allowed_user_ids={1},
+                forum_chat_id=-1001,
+                data_dir=root,
+                runtime_dir=root / "rt",
+                inbox_dir=root / "rt/inbox",
+                state_file=root / "rt/state.json",
+            )
+            app = bot_mod.BridgeApp.__new__(bot_mod.BridgeApp)
+            app.cfg = cfg
+            app._forum_flood_until = 0.0
+            app._forum_op_timestamps = bot_mod.deque()
+            app.bot = SimpleNamespace(
+                delete_messages=AsyncMock(
+                    side_effect=TelegramRetryAfter(
+                        DeleteMessages(chat_id=-1001, message_ids=[1, 2]), "flood", 15
+                    )
+                ),
+                delete_message=AsyncMock(),
+            )
+            await app._delete_chain_messages_safe(-1001, [1, 2, 3])
+            self.assertTrue(app._in_forum_flood_cooldown())
+            app.bot.delete_message.assert_not_called()
+
+            # Already in cooldown: no Telegram calls at all
+            app.bot.delete_messages.reset_mock()
+            await app._delete_chain_messages_safe(-1001, [4, 5])
+            app.bot.delete_messages.assert_not_called()
+
+            # Non-flood BadRequest: fallback single deletes capped at _MAX_CHAIN_DELETE_FALLBACK
+            app._forum_flood_until = 0.0
+            app._forum_op_timestamps.clear()
+            app.bot.delete_messages = AsyncMock(
+                side_effect=TelegramBadRequest(
+                    DeleteMessages(chat_id=-1001, message_ids=list(range(1, 31))), "bad request"
+                )
+            )
+            await app._delete_chain_messages_safe(-1001, list(range(1, 31)))
+            self.assertEqual(app.bot.delete_message.await_count, bot_mod._MAX_CHAIN_DELETE_FALLBACK)
+
+    async def test_subagent_rate_limited_creation_and_deferred_delete_drain(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = config_mod.Config(
+                bot_token="123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                allowed_user_ids={1},
+                forum_chat_id=-1001,
+                data_dir=root,
+                runtime_dir=root / "rt",
+                inbox_dir=root / "rt/inbox",
+                state_file=root / "rt/state.json",
+            )
+            app = bot_mod.BridgeApp.__new__(bot_mod.BridgeApp)
+            app.cfg = cfg
+            app.state = state_mod.BridgeState(cfg.state_file)
+            app.state.subagent_topics["sub-1"] = {
+                "thread_id": 555,
+                "role": "worker",
+                "parent_conv_id": "parent-1",
+            }
+            app._forum_flood_until = 0.0
+            app._forum_op_timestamps = bot_mod.deque()
+            app._deferred_topic_deletes = bot_mod.deque()
+            app._topic_icons_loaded = True
+            app._topic_icons_retry_after = 0.0
+            app._topic_icon_emoji_map = {}
+            app._reopen_cooldown_until = {}
+            app._topic_style_edit_skip = set()
+            app._chat_inactive_ticks = {}
+            app._resolve_forum_dest = AsyncMock(return_value=(10, "chat", {"thread_id": 10}))
+            app.bot = SimpleNamespace(
+                create_forum_topic=AsyncMock(),
+                delete_forum_topic=AsyncMock(),
+                send_message=AsyncMock(),
+            )
+
+            # Exhaust low-priority budget -> subagent creation returns None without calling API
+            for _ in range(bot_mod._FORUM_RATE_LOW_MAX_OPS):
+                self.assertTrue(app._try_acquire_forum_slot("low"))
+            meta = SimpleNamespace(non_top_level=True, parent_conversation_id="parent-1", spawner_conversation_id="", workspace_path="")
+            created = await app._create_subagent_topic_locked("sub-2", "helper", "parent-1", meta=meta)
+            self.assertIsNone(created)
+            app.bot.create_forum_topic.assert_not_called()
+
+            # Subagent finish during cooldown queues deletion and drains once cooldown ends
+            app._forum_flood_until = time.monotonic() + 30.0
+            await app._handle_subagent_finished(
+                watcher_mod.WatchEvent(kind="subagent_finished", conversation_id="parent-1", subagent_id="sub-1", parent_conv_id="parent-1", text="done")
+            )
+            self.assertNotIn("sub-1", app.state.subagent_topics)
+            self.assertEqual(list(app._deferred_topic_deletes), [555])
+            app.bot.delete_forum_topic.assert_not_called()
+
+            app._forum_flood_until = 0.0
+            app._forum_op_timestamps.clear()
+            await app._drain_deferred_topic_deletes()
+            self.assertEqual(list(app._deferred_topic_deletes), [])
+            app.bot.delete_forum_topic.assert_awaited_once_with(chat_id=-1001, message_thread_id=555)
+
+    async def test_get_updates_retry_after_middleware_and_watchfiles_quiet(self) -> None:
+        import logging
+        from aiogram.methods import GetMe, GetUpdates
+        from unittest.mock import patch
+
+        self.assertGreaterEqual(logging.getLogger("watchfiles").level, logging.WARNING)
+        self.assertGreaterEqual(bot_mod._POLLING_BACKOFF_CONFIG.max_delay, 30.0)
+
+        mw = bot_mod._GetUpdatesRetryAfterMiddleware()
+        method = GetUpdates(timeout=10)
+        calls = 0
+
+        async def _make_req(_bot, _method):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise TelegramRetryAfter(method, "flood", 5)
+            return []
+
+        with patch("bot.asyncio.sleep", new_callable=AsyncMock) as sleep_mock:
+            res = await mw(_make_req, SimpleNamespace(), method)
+        self.assertEqual(res, [])
+        self.assertEqual(calls, 2)
+        sleep_mock.assert_awaited_once_with(5.5)
+
+        other_calls = 0
+
+        async def _make_other(_bot, _method):
+            nonlocal other_calls
+            other_calls += 1
+            raise TelegramRetryAfter(GetMe(), "flood", 5)
+
+        with patch("bot.asyncio.sleep", new_callable=AsyncMock) as sleep_mock:
+            with self.assertRaises(TelegramRetryAfter):
+                await mw(_make_other, SimpleNamespace(), GetMe())
+        self.assertEqual(other_calls, 1)
+        sleep_mock.assert_not_called()
+
 
 class ExtensionRuntimeTests(unittest.TestCase):
     def test_config_skip_dotenv_and_runtime_overrides(self) -> None:
@@ -1327,6 +1570,14 @@ class ExtensionRuntimeTests(unittest.TestCase):
                 json.dumps({"url": "http://127.0.0.1:9999/hook", "token": "loopback-tok"}),
                 encoding="utf-8",
             )
+            os.chmod(target, 0o644)
+            with patch.dict(
+                os.environ,
+                {"AG_TG_HOOK_TARGET_FILE": str(target), "AG_TG_HOOK_URL": "", "HOOK_SERVER_TOKEN": ""},
+                clear=False,
+            ):
+                self.assertEqual(hook_forwarder._resolve_target(), ("", ""))
+            os.chmod(target, 0o600)
             with patch.dict(
                 os.environ,
                 {"AG_TG_HOOK_TARGET_FILE": str(target), "AG_TG_HOOK_URL": "", "HOOK_SERVER_TOKEN": ""},

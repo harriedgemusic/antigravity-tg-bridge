@@ -36,15 +36,175 @@ let lastTest: BotTestResult | null = null
 let toastState: { level: 'info' | 'success' | 'error'; text: string } | null = null
 let toastTimer: number | null = null
 let advancedOpen = false
+let lastStateSnapshot = ''
+let lastFormSnapshot = ''
+let toastEl: HTMLElement | null = null
+let testResultSlot: HTMLElement | null = null
+
+interface BusyRefs {
+  startBtn: HTMLButtonElement
+  stopBtn: HTMLButtonElement
+  testBtn: HTMLButtonElement
+  busyBtns: HTMLButtonElement[]
+}
+interface StatusRefs {
+  dot: HTMLElement
+  phaseText: HTMLElement
+  pillsWrap: HTMLElement
+  messageEl: HTMLElement
+}
+let busyRefs: BusyRefs | null = null
+let statusRefs: StatusRefs | null = null
+
+const VALID_PHASES = new Set<string>([
+  'needs_setup',
+  'stopped',
+  'starting',
+  'running',
+  'shared',
+  'stopping',
+  'conflict',
+  'error',
+])
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function isTrustedHostMessage(event: MessageEvent): boolean {
+  if (window.parent !== window && event.source !== window.parent) return false
+  if (
+    event.origin &&
+    event.origin !== location.origin &&
+    !event.origin.startsWith('vscode-webview://')
+  ) {
+    return false
+  }
+  return isPlainObject(event.data) && typeof event.data.type === 'string'
+}
+
+function isValidSettingsPayload(data: unknown): data is SettingsPayload {
+  if (!isPlainObject(data)) return false
+  if (!isPlainObject(data.status)) return false
+  if (typeof data.status.phase !== 'string' || !VALID_PHASES.has(data.status.phase)) return false
+  if (typeof data.status.message !== 'string' || typeof data.status.role !== 'string') return false
+  if (!isPlainObject(data.secrets)) return false
+  if (typeof data.secrets.hasBotToken !== 'boolean') return false
+  if (typeof data.secrets.allowedUserIds !== 'string') return false
+  if (typeof data.secrets.forumChatId !== 'string') return false
+  if (!isPlainObject(data.settings)) return false
+  if (!isPlainObject(data.diagnostics)) return false
+  if (typeof data.diagnostics.depsOk !== 'boolean') return false
+  if (data.resolvedLanguage !== 'en' && data.resolvedLanguage !== 'ru') return false
+  if (typeof data.platform !== 'string') return false
+  return true
+}
+
+function formSnapshotOf(data: SettingsPayload): string {
+  return JSON.stringify({
+    secrets: data.secrets,
+    settings: data.settings,
+    diagnostics: data.diagnostics,
+    resolvedLanguage: data.resolvedLanguage,
+    platform: data.platform,
+  })
+}
+
+function updateToastUi(): void {
+  if (!toastState) {
+    if (toastEl) {
+      toastEl.remove()
+      toastEl = null
+    }
+    return
+  }
+  const cls =
+    toastState.level === 'success'
+      ? 'toast ok'
+      : toastState.level === 'error'
+        ? 'toast err'
+        : 'toast'
+  if (!toastEl) {
+    toastEl = el('div', { className: cls, textContent: toastState.text })
+    document.body.appendChild(toastEl)
+  } else {
+    toastEl.className = cls
+    toastEl.textContent = toastState.text
+  }
+}
 
 function showToast(level: 'info' | 'success' | 'error', text: string): void {
   toastState = { level, text }
   if (toastTimer !== null) window.clearTimeout(toastTimer)
   toastTimer = window.setTimeout(() => {
     toastState = null
-    render()
+    updateToastUi()
   }, 5000)
-  render()
+  updateToastUi()
+}
+
+function updateBusyUi(): void {
+  if (!busyRefs || !currentData || !draft) return
+  const busy = busyAction !== null
+  const phase = currentData.status.phase
+  const isActive = phase === 'running' || phase === 'shared' || phase === 'starting'
+  busyRefs.startBtn.disabled = busy || isActive
+  busyRefs.startBtn.className = isActive ? '' : 'primary'
+  busyRefs.stopBtn.disabled = busy || !isActive
+  busyRefs.testBtn.disabled =
+    busy || (!currentData.secrets.hasBotToken && !draft.botToken.trim())
+  for (const btn of busyRefs.busyBtns) {
+    btn.disabled = busy
+  }
+}
+
+function updateStatusUi(data: SettingsPayload): void {
+  if (!statusRefs) return
+  const t = getStrings(data.resolvedLanguage)
+  const { status, diagnostics } = data
+  const roleLabel =
+    status.role === 'leader' ? t.roleLeader : status.role === 'follower' ? t.roleFollower : null
+  statusRefs.dot.className = dotClass(status.phase)
+  statusRefs.phaseText.textContent = t.phaseLabels[status.phase]
+  clear(statusRefs.pillsWrap)
+  const pills: Array<Node | null> = [
+    status.botUsername ? el('span', { className: 'pill ok', textContent: status.botUsername }) : null,
+    roleLabel ? el('span', { className: 'pill', textContent: roleLabel }) : null,
+    status.pid ? el('span', { className: 'pill', textContent: `PID ${status.pid}` }) : null,
+    el('span', {
+      className: `pill ${diagnostics.depsOk ? 'ok' : 'warn'}`,
+      textContent: diagnostics.depsOk ? t.depsOk : t.depsMissing,
+    }),
+    diagnostics.accessibilityTrusted !== null
+      ? el('span', {
+          className: `pill ${diagnostics.accessibilityTrusted ? 'ok' : 'warn'}`,
+          textContent: diagnostics.accessibilityTrusted ? t.accessOk : t.accessMissing,
+        })
+      : null,
+  ]
+  for (const pill of pills) {
+    if (pill) statusRefs.pillsWrap.appendChild(pill)
+  }
+  statusRefs.messageEl.textContent = status.lastError
+    ? `${status.message} — ${status.lastError}`
+    : status.message
+}
+
+function updateTestResultUi(): void {
+  if (!testResultSlot || !currentData) return
+  clear(testResultSlot)
+  if (!lastTest) return
+  const t = getStrings(currentData.resolvedLanguage)
+  testResultSlot.appendChild(
+    el('div', {
+      className: `test-result ${lastTest.ok ? 'ok' : 'err'}`,
+      textContent: lastTest.ok
+        ? t.testOk(lastTest.username ?? '', lastTest.botId ? String(lastTest.botId) : '')
+        : t.testFail(lastTest.error ?? ''),
+    }),
+  )
 }
 
 function initDraft(data: SettingsPayload, preserveEdits: boolean): void {
@@ -191,10 +351,10 @@ function render(): void {
   clear(root)
 
   const container = el('div', { className: 'container' })
-
-  if (toastState) {
-    const cls = toastState.level === 'success' ? 'toast ok' : toastState.level === 'error' ? 'toast err' : 'toast'
-    container.appendChild(el('div', { className: cls, textContent: toastState.text }))
+  const busyBtns: HTMLButtonElement[] = []
+  const trackBusy = (b: HTMLButtonElement): HTMLButtonElement => {
+    busyBtns.push(b)
+    return b
   }
 
   // Header
@@ -215,51 +375,48 @@ function render(): void {
   )
 
   // Status Card
-  const roleLabel =
-    status.role === 'leader' ? t.roleLeader : status.role === 'follower' ? t.roleFollower : null
+  const dot = el('span', { className: dotClass(status.phase) })
+  const phaseText = el('strong', { textContent: t.phaseLabels[status.phase] })
+  const pillsWrap = el('span', { className: 'status-bar' })
+  const messageEl = el('div', { className: 'hint' })
+  statusRefs = { dot, phaseText, pillsWrap, messageEl }
+  updateStatusUi(data)
+
+  const startBtn = makeButton(t.start, () => vscode.postMessage({ type: 'start' }), {
+    cls: isActive ? undefined : 'primary',
+    disabled: busy || isActive,
+  })
+  const stopBtn = makeButton(t.stop, () => vscode.postMessage({ type: 'stop' }), {
+    disabled: busy || !isActive,
+  })
   const statusCard = el('section', { className: 'card' }, [
     el('div', { className: 'card-header' }, [
       el('div', {}, [
         el('h2', { textContent: t.statusTitle }),
-        el('div', { className: 'status-bar' }, [
-          el('span', { className: dotClass(status.phase) }),
-          el('strong', { textContent: t.phaseLabels[status.phase] }),
-          status.botUsername ? el('span', { className: 'pill ok', textContent: status.botUsername }) : null,
-          roleLabel ? el('span', { className: 'pill', textContent: roleLabel }) : null,
-          status.pid ? el('span', { className: 'pill', textContent: `PID ${status.pid}` }) : null,
-          el('span', {
-            className: `pill ${diagnostics.depsOk ? 'ok' : 'warn'}`,
-            textContent: diagnostics.depsOk ? t.depsOk : t.depsMissing,
-          }),
-          diagnostics.accessibilityTrusted !== null
-            ? el('span', {
-                className: `pill ${diagnostics.accessibilityTrusted ? 'ok' : 'warn'}`,
-                textContent: diagnostics.accessibilityTrusted ? t.accessOk : t.accessMissing,
-              })
-            : null,
-        ]),
+        el('div', { className: 'status-bar' }, [dot, phaseText, pillsWrap]),
       ]),
       el('div', { className: 'btn-row' }, [
-        makeButton(t.start, () => vscode.postMessage({ type: 'start' }), {
-          cls: isActive ? undefined : 'primary',
-          disabled: busy || isActive,
-        }),
-        makeButton(t.stop, () => vscode.postMessage({ type: 'stop' }), {
-          disabled: busy || !isActive,
-        }),
-        makeButton(t.restart, () => vscode.postMessage({ type: 'restart' }), { disabled: busy }),
-        makeButton(t.refresh, () => vscode.postMessage({ type: 'refresh' }), { disabled: busy }),
+        startBtn,
+        stopBtn,
+        trackBusy(
+          makeButton(t.restart, () => vscode.postMessage({ type: 'restart' }), { disabled: busy }),
+        ),
+        trackBusy(
+          makeButton(t.refresh, () => vscode.postMessage({ type: 'refresh' }), { disabled: busy }),
+        ),
         makeButton(t.showLogs, () => vscode.postMessage({ type: 'showLogs' })),
       ]),
     ]),
-    el('div', {
-      className: 'hint',
-      textContent: status.lastError ? `${status.message} — ${status.lastError}` : status.message,
-    }),
+    messageEl,
   ])
   container.appendChild(statusCard)
 
   // Telegram Auth Card
+  const testBtn = makeButton(
+    t.testConn,
+    () => vscode.postMessage({ type: 'testConnection', botTokenOverride: d.botToken || undefined }),
+    { disabled: busy || (!secrets.hasBotToken && !d.botToken.trim()) },
+  )
   const botTokenInput = el('input', {
     type: d.showBotToken ? 'text' : 'password',
     autocomplete: 'off',
@@ -274,6 +431,7 @@ function render(): void {
     d.botToken = botTokenInput.value
     if (d.botToken) d.clearBotToken = false
     dirty = true
+    updateBusyUi()
   })
 
   const hookTokenInput = el('input', {
@@ -292,6 +450,9 @@ function render(): void {
     dirty = true
   })
 
+  testResultSlot = el('div')
+  updateTestResultUi()
+
   const authCard = el('section', { className: 'card' }, [
     el('div', { className: 'card-header' }, [
       el('div', {}, [
@@ -299,12 +460,12 @@ function render(): void {
         el('div', { className: 'card-sub', textContent: t.authSub }),
       ]),
       el('div', { className: 'btn-row' }, [
-        makeButton(t.importEnv, () => vscode.postMessage({ type: 'importEnv' }), { disabled: busy }),
-        makeButton(
-          t.testConn,
-          () => vscode.postMessage({ type: 'testConnection', botTokenOverride: d.botToken || undefined }),
-          { disabled: busy || (!secrets.hasBotToken && !d.botToken.trim()) },
+        trackBusy(
+          makeButton(t.importEnv, () => vscode.postMessage({ type: 'importEnv' }), {
+            disabled: busy,
+          }),
         ),
+        testBtn,
       ]),
     ]),
     el('div', { className: 'security-note', textContent: t.securityNote }),
@@ -373,14 +534,7 @@ function render(): void {
         el('div', { className: 'hint', textContent: t.hookTokenHint }),
       ]),
     ]),
-    lastTest
-      ? el('div', {
-          className: `test-result ${lastTest.ok ? 'ok' : 'err'}`,
-          textContent: lastTest.ok
-            ? t.testOk(lastTest.username ?? '', lastTest.botId ? String(lastTest.botId) : '')
-            : t.testFail(lastTest.error ?? ''),
-        })
-      : null,
+    testResultSlot,
   ])
   container.appendChild(authCard)
 
@@ -489,10 +643,23 @@ function render(): void {
         el('div', { className: 'kv-v', textContent: diagnostics.runtimeDir }),
       ]),
       el('div', { className: 'btn-row' }, [
-        makeButton(t.installDeps, () => vscode.postMessage({ type: 'installDependencies' }), { disabled: busy }),
+        trackBusy(
+          makeButton(t.installDeps, () => vscode.postMessage({ type: 'installDependencies' }), {
+            disabled: busy,
+          }),
+        ),
         diagnostics.hooksInstalled
-          ? makeButton(t.removeHooks, () => vscode.postMessage({ type: 'removeHooks' }), { disabled: busy, cls: 'danger' })
-          : makeButton(t.installHooks, () => vscode.postMessage({ type: 'installHooks' }), { disabled: busy }),
+          ? trackBusy(
+              makeButton(t.removeHooks, () => vscode.postMessage({ type: 'removeHooks' }), {
+                disabled: busy,
+                cls: 'danger',
+              }),
+            )
+          : trackBusy(
+              makeButton(t.installHooks, () => vscode.postMessage({ type: 'installHooks' }), {
+                disabled: busy,
+              }),
+            ),
         data.platform === 'darwin'
           ? makeButton(t.openAccessibility, () => vscode.postMessage({ type: 'openAccessibilitySettings' }))
           : null,
@@ -503,36 +670,61 @@ function render(): void {
   // Sticky Save Footer
   container.appendChild(
     el('div', { className: 'save-footer' }, [
-      makeButton(t.save, () => saveConfig(false), { disabled: busy }),
-      makeButton(t.saveAndRestart, () => saveConfig(true), { cls: 'primary', disabled: busy }),
+      trackBusy(makeButton(t.save, () => saveConfig(false), { disabled: busy })),
+      trackBusy(
+        makeButton(t.saveAndRestart, () => saveConfig(true), { cls: 'primary', disabled: busy }),
+      ),
     ]),
   )
 
+  busyRefs = { startBtn, stopBtn, testBtn, busyBtns }
   root.appendChild(container)
+  updateToastUi()
   window.scrollTo(0, scrollY)
 }
 
-window.addEventListener('message', (event: MessageEvent<SettingsOutgoingMessage>) => {
-  const msg = event.data
-  if (!msg || typeof msg.type !== 'string') return
+window.addEventListener('message', (event: MessageEvent) => {
+  if (!isTrustedHostMessage(event)) return
+  const msg = event.data as SettingsOutgoingMessage & Record<string, unknown>
   switch (msg.type) {
-    case 'state':
+    case 'state': {
+      if (!isValidSettingsPayload(msg.data)) return
+      const fullSnap = JSON.stringify(msg.data)
+      if (fullSnap === lastStateSnapshot) return
+      const nextFormSnap = formSnapshotOf(msg.data)
       currentData = msg.data
       initDraft(msg.data, dirty)
-      render()
+      lastStateSnapshot = fullSnap
+      if (nextFormSnap === lastFormSnapshot && statusRefs && busyRefs) {
+        updateStatusUi(msg.data)
+        updateBusyUi()
+      } else {
+        lastFormSnapshot = nextFormSnap
+        render()
+      }
       break
+    }
     case 'busy':
+      if (msg.action !== null && typeof msg.action !== 'string') return
       busyAction = msg.action
-      render()
+      updateBusyUi()
       break
     case 'toast':
+      if (
+        (msg.level !== 'info' && msg.level !== 'success' && msg.level !== 'error') ||
+        typeof msg.text !== 'string'
+      ) {
+        return
+      }
       showToast(msg.level, msg.text)
       break
     case 'testResult':
+      if (!isPlainObject(msg.result) || typeof msg.result.ok !== 'boolean') return
       lastTest = msg.result
-      render()
+      updateTestResultUi()
       break
     case 'generatedHookToken':
+      if (typeof msg.token !== 'string') return
       if (draft) {
         draft.hookServerToken = msg.token
         draft.clearHookServerToken = false
@@ -543,6 +735,8 @@ window.addEventListener('message', (event: MessageEvent<SettingsOutgoingMessage>
       break
     case 'saved':
       dirty = false
+      lastStateSnapshot = ''
+      lastFormSnapshot = ''
       if (draft) {
         draft.botToken = ''
         draft.clearBotToken = false
@@ -551,6 +745,7 @@ window.addEventListener('message', (event: MessageEvent<SettingsOutgoingMessage>
       }
       break
     case 'importedEnv':
+      if (typeof msg.count !== 'number' || !Number.isFinite(msg.count)) return
       if (currentData) {
         initDraft(currentData, false)
         render()

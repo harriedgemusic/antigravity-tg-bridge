@@ -13,7 +13,9 @@ export class SettingsPanel implements vscode.Disposable {
   static show(context: vscode.ExtensionContext, manager: BridgeManager): void {
     if (SettingsPanel.current) {
       SettingsPanel.current.panel.reveal(vscode.ViewColumn.Active)
-      void SettingsPanel.current.pushState()
+      if (SettingsPanel.current.panel.visible) {
+        void SettingsPanel.current.pushState({ skipDiagnosticsRefresh: true })
+      }
       return
     }
     const panel = vscode.window.createWebviewPanel(
@@ -39,11 +41,16 @@ export class SettingsPanel implements vscode.Disposable {
 
     this.disposables.push(
       panel.onDidDispose(() => this.dispose()),
+      panel.onDidChangeViewState((e) => {
+        if (e.webviewPanel.visible) {
+          void this.pushState({ skipDiagnosticsRefresh: true })
+        }
+      }),
       panel.webview.onDidReceiveMessage((msg: SettingsIncomingMessage) => {
         void this.handleMessage(msg)
       }),
       manager.onDidChangeStatus(() => {
-        void this.pushState()
+        void this.pushState({ skipDiagnosticsRefresh: true })
       }),
     )
   }
@@ -53,30 +60,37 @@ export class SettingsPanel implements vscode.Disposable {
     void this.panel.webview.postMessage(msg)
   }
 
-  async pushState(): Promise<void> {
-    const data = await this.manager.buildSettingsPayload()
+  async pushState(opts?: {
+    forceDiagnostics?: boolean
+    skipDiagnosticsRefresh?: boolean
+  }): Promise<void> {
+    if (this.disposed || !this.panel.visible) return
+    const data = await this.manager.buildSettingsPayload(opts)
+    if (this.disposed || !this.panel.visible) return
     this.post({ type: 'state', data })
   }
 
   private async handleMessage(msg: SettingsIncomingMessage): Promise<void> {
-    if (!msg || typeof msg.type !== 'string') return
+    if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return
     try {
       switch (msg.type) {
         case 'ready':
-        case 'refresh':
           await this.pushState()
+          break
+        case 'refresh':
+          await this.pushState({ forceDiagnostics: true })
           break
         case 'setLanguage':
           if (msg.language === 'auto' || msg.language === 'en' || msg.language === 'ru') {
             await updateBridgeSettings({ uiLanguage: msg.language })
-            await this.pushState()
+            await this.pushState({ skipDiagnosticsRefresh: true })
           }
           break
         case 'save': {
           this.post({ type: 'busy', action: 'save' })
           const res = await this.manager.saveFromSettings(
-            msg.secrets ?? {},
-            msg.settings ?? {},
+            msg.secrets && typeof msg.secrets === 'object' ? msg.secrets : {},
+            msg.settings && typeof msg.settings === 'object' ? msg.settings : {},
             Boolean(msg.restart),
           )
           this.post({ type: 'saved' })
@@ -95,23 +109,21 @@ export class SettingsPanel implements vscode.Disposable {
         case 'start':
           this.post({ type: 'busy', action: 'start' })
           await this.manager.start()
-          await this.pushState()
           break
         case 'stop':
           this.post({ type: 'busy', action: 'stop' })
           await this.manager.stop()
-          await this.pushState()
           break
         case 'restart':
           this.post({ type: 'busy', action: 'restart' })
           await this.manager.restart()
-          await this.pushState()
           break
         case 'testConnection': {
           this.post({ type: 'busy', action: 'test' })
-          const result = await this.manager.testConnection(msg.botTokenOverride)
+          const override =
+            typeof msg.botTokenOverride === 'string' ? msg.botTokenOverride : undefined
+          const result = await this.manager.testConnection(override)
           this.post({ type: 'testResult', result })
-          await this.pushState()
           break
         }
         case 'generateHookToken':
@@ -123,7 +135,7 @@ export class SettingsPanel implements vscode.Disposable {
         case 'installDependencies':
           this.post({ type: 'busy', action: 'deps' })
           await this.manager.installDependencies()
-          await this.pushState()
+          await this.pushState({ skipDiagnosticsRefresh: true })
           this.post({ type: 'toast', level: 'success', text: 'Python dependencies installed.' })
           break
         case 'importEnv': {
